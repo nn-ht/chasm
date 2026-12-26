@@ -1,0 +1,7 @@
+; Copy bytes, stopping before any backend tries to print EOF.
+loop: read ch
+    beq ch eof done
+    write ch
+    jmp loop
+done:
+    halt

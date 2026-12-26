@@ -1,0 +1,12 @@
+; Map the byte 'a' to 'A', preserving all other bytes.
+again:
+    read ch
+    beq ch eof done
+    beq ch 'a' change
+    write ch
+    jmp again
+change:
+    out 'A'
+    jmp again
+done:
+    halt

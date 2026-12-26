@@ -1,0 +1,15 @@
+; Reverse one line using the reusable stack. Empty input is valid.
+read_next:
+    read ch
+    beq ch eof drain
+    beq ch 10 drain
+    push ch
+    jmp read_next
+drain:
+    null K done
+    pop ch
+    write ch
+    jmp drain
+done:
+    newline
+    halt

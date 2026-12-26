@@ -1,0 +1,25 @@
+; Count from zero to seven. All flags initially hold zero.
+loop:
+    jbit high high_one
+    out '0'
+    jmp middle
+high_one:
+    out '1'
+middle:
+    jbit mid mid_one
+    out '0'
+    jmp last
+mid_one:
+    out '1'
+last:
+    jbit low low_one
+    out '0'
+    jmp step
+low_one:
+    out '1'
+step:
+    newline
+    bump low loop
+    bump mid loop
+    bump high loop
+    halt

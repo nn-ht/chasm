@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.mb -text
+*.dis -text
+*.mu -text
+*.lisp -text
+*.in -text

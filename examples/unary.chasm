@@ -1,0 +1,19 @@
+; Unary addition. Each ( is one and ) terminates a number.
+; For example, (()(() gives (((() because two plus two is four.
+    mov tally N
+first:
+    input second
+    pair tally Y tally
+    jmp first
+second:
+    input print
+    pair tally Y tally
+    jmp second
+print:
+    null tally done
+    out (
+    cdr tally tally
+    jmp print
+done:
+    out )
+    halt

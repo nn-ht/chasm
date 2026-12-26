@@ -1,0 +1,38 @@
+next:
+read x
+beq x eof done
+beq x 40 open
+beq x 41 close
+beq x 34 string
+beq x 59 comment
+jmp next
+open:
+push x
+jmp next
+close:
+null K invalid
+pop x
+jmp next
+string:
+read x
+beq x eof invalid
+beq x 34 next
+beq x 92 escape
+jmp string
+escape:
+read x
+beq x eof invalid
+jmp string
+comment:
+read x
+beq x eof done
+beq x 10 next
+jmp comment
+done:
+null K valid
+invalid:
+out 78
+halt
+valid:
+out 89
+halt

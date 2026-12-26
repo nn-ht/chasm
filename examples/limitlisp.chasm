@@ -1,0 +1,231 @@
+; LimitLISP v0.1. Assemble with ./chasm -t all examples/limitlisp.chasm
+;
+; Supply one well-formed pair (program . argument) with no whitespace.
+; ')' encodes nil. '(' followed by two trees encodes their pair.
+; Output is one tree. The Malbolge program detects the I/O convention
+; from the first '('. Under the written rules a newline precedes the
+; tree. The reference interpreters print just the tree.
+;
+; Budget pairs and live stack entries together. Dis has 16,941 slots
+; and Malbolge has 17,398. Unshackled adds pages of 19,683 slots.
+; Stack slots are reused. Pairs live until halt. Malbolge stops on
+; exhaustion, possibly during output. Dis leaves stack and heap
+; collision unchecked. Unshackled depends on interpreter resources.
+; All occurrences of Y in the input share a single immutable pair.
+;
+; In the notation below, 0 means nil, (a.b) means a pair, and Y = (0.0).
+; The left column gives canonical expression trees. Tags use nil tests.
+;
+;   0                current argument X
+;   (0.e)            car of e
+;   (Y.e)            cdr of e
+;   ((0.Y).t)        quote nonempty t, or return the initial argument if t=0
+;   ((Y.0).(a.b))    cons the results of a and b
+;   ((Y.Y).(p.(a.b))) evaluate a if p is nonempty, otherwise evaluate b
+;   (((Y.0).Y).e)    call this program on the result of e
+;
+; Only nil is false. Both projections of nil are nil. For a constant nil
+; use car of quoted Y. A tail call consumes no additional stack space.
+; A two-stack machine can use X = (state.(left.right)), with stack symbols
+; as trees. Branch on the state and top symbols, update with cons and cdr,
+; and tail-call the new configuration. Return X in the halting state.
+;
+; From the examples directory with the reference executables named dis and mb
+;   t='(((()))())())'                   # cons X X applied to Y
+;   printf %s "$t" | dis limitlisp.dis
+;   printf '(%s%s' "$(cat limitlisp.lisp)" "$t" | mb limitlisp.mb
+;   p=$(cat limitlisp.lisp)
+;   printf '(%s(%s%s' "$p" "$p" "$t" | mb limitlisp.mb
+; All three print (())()). The last runs the evaluator on itself and the
+; example. limitlisp.lisp contains one evaluator tree without a newline.
+;
+; Reading limitlisp.lisp in conventional notation, let E = car X, v = cdr X,
+; T = car E, r = cdr E, L = car T, R = cdr T, and A = initial argument.
+; ev(e,x) expands to recur(cons(e,x)). Leaving x out supplies v.
+;   if E
+;     if T
+;       if L
+;         if R
+;           if car L then ev(car A,ev(r))
+;           else if ev(car r) then ev(car(cdr r)) else ev(cdr(cdr r))
+;         else cons(ev(car r),ev(cdr r))
+;       else if R then (if r then r else cdr A) else cdr(ev(r))
+;     else car(ev(r))
+;   else v
+;
+; Assembly uses destination first. N is nil. K is the stack, initially
+; empty. 'input' branches on ')'. M is a private marker. 'pending' tests
+; for M, and 'swap X V' replaces the stack top with V and puts the old
+; top in X. Only the reader can modify a pair, before exposing it.
+;
+; Read ahead to recognize Y. While building a node, its right field links
+; to its parent. M in the left field means we still need the left child.
+; Once both children are available, restore the parent and finish the node.
+read:
+    input leaf (
+open:
+    input atom
+    pair K M K
+    jmp open
+atom:
+    input unit
+    pair K N K
+    jmp open
+unit:
+    mov V Y
+    jmp reduce
+leaf:
+    mov V N
+reduce:
+    null K run
+    car T K
+    pending T left
+    cdr L K
+    setright K V
+    mov V K
+    mov K L
+    jmp reduce
+left:
+    setleft K V
+    jmp read
+
+; P is the root program, E the current expression and V the result.
+; B holds the initial argument. M marks a recursive call.
+run:
+    car P V
+    cdr X V
+    mov B X
+restart:
+    mov E P
+eval:
+    null E var
+    car T E
+    null T projectedHead
+    car L T
+    cdr R T
+    null L short
+    null R binary
+    car L L
+    null L predicate
+    cdr E E
+    null E restart
+    push M
+    jmp eval
+short:
+    cdr E E
+    null R projectedTail
+    null E original
+    mov V E
+    jmp ret
+original:
+    mov V B
+    jmp ret
+
+; Fold a chain of head projections into a single walk. If the
+; operand contains another operation, evaluate the full expression.
+predicate:
+    cdr R E
+    car L R
+    mov V X
+walk:
+    null L resolved
+    car T L
+    cdr L L
+    null T down
+    jmp frame
+down:
+    null V walk
+    car V V
+    jmp walk
+resolved:
+    cdr E R
+    jmp select
+
+; Each binary frame holds X and the original expression.
+; Its tag distinguishes a choice from a construction.
+binary:
+    cdr R E
+frame:
+    push X
+    push E
+    car E R
+    jmp eval
+projectedHead:
+    cdr E E
+    null E headX
+    jmp save
+projectedTail:
+    null E tailX
+save:
+    push T
+    jmp eval
+
+; A direct projection of the current argument needs no continuation.
+headX:
+    null X var
+    car V X
+    jmp ret
+tailX:
+    null X var
+    cdr V X
+    jmp ret
+var:
+    mov V X
+
+; A saved binary expression has a nonempty operand pair. The
+; cons tag itself has an empty tail and marks the second phase.
+ret:
+    null K emit
+    pop T
+    pending T again
+    null T head
+    car L T
+    null L tail
+    cdr R T
+    null R finish
+    cdr E R
+    cdr R L
+    null R first
+    pop X
+select:
+    null V no
+    car E E
+    jmp eval
+no:
+    cdr E E
+    jmp eval
+first:
+    swap X V
+    push L
+    jmp eval
+again:
+    mov X V
+    jmp restart
+finish:
+    pop L
+    pair V L V
+    jmp ret
+head:
+    null V ret
+    car V V
+    jmp ret
+tail:
+    null V ret
+    cdr V V
+    jmp ret
+
+; Iterative preorder traversal. Only pending right subtrees need space.
+emit:
+    null V empty
+    out (
+    cdr R V
+    push R
+    car V V
+    jmp emit
+empty:
+    out )
+    null K stop
+    pop V
+    jmp emit
+stop:
+    halt

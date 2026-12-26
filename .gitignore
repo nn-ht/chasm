@@ -1,0 +1,4 @@
+/chasm
+/tests/machine
+/tests/large-machine
+__pycache__/
