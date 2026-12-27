@@ -141,23 +141,20 @@ static uint32_t rng;
 static unsigned toss(void){rng=rng*1664525u+1013904223u;return rng>>8;}
 static int rl(int i){return (i*2%1024+i/512);}
 static int work,rounds,farthest,preferCrazy,order;
-static unsigned char low[243][243];
-static unsigned short rot[MEM],q[MEM];
-static int seen[MEM],stamp;
-static Bits seq[MEM];
+static unsigned short rot[MEM],q[MEM+1];
+static int stamp,lazy;
+/* Keep paths in traversal order. The high half of each index tags
+   the current set, the low half locates its first path. */
+static uint32_t seen[MEM],tag;
+static Bits seq[MEM+1];
 typedef struct { uint64_t key; int stamp,cost; } Miss;
 static Miss misses[4096];
 #ifdef _OPENMP
-#pragma omp threadprivate(order,pass,nr,limit,slot,solutions,work,rounds,farthest,q,seen,stamp,seq,misses)
+#pragma omp threadprivate(order,pass,nr,limit,slot,solutions,work,rounds,farthest,q,seen,tag,stamp,lazy,seq,misses)
 #endif
 static int weight[1024];
-static void initLow(void){
-    if(low[0][0])return;
-    for(int i=0;i<243;i++)for(int j=0;j<243;j++)low[i][j]=op(i,j)%243;
-}
 static void setup(void){
     for(int i=1;i<1024;i++)weight[i]=3*weight[i/2]+i%2;
-    initLow();
     for(int i=0;i<MEM;i++){
         rot[i]=ro(i);
         for(int p=1,t=1;p<MEM;p*=3,t*=2){
@@ -176,7 +173,30 @@ enum {HALF=7};
 /* Start with the smallest allowed word. Vary only ambiguous
    trits, least significant first, in the same numeric order. */
 static int reaches(Trit s,int mask,int v,Bits b){
-    if(seen[v]==stamp){solutions[nr++]=b|seq[v];return 1;}
+    if(seen[v]>=tag){solutions[nr++]=b|seq[seen[v]&65535];return 1;}
+    /* For a fixed goal, invert the last forward layer on demand.
+       A rotation has one parent. For a mix, vary the trits that
+       admit both zero and one. The earliest parent wins, with a
+       mix preceding a rotation at the same index. */
+    if(lazy){
+        uint32_t pos=seen[(v%19683)*3+v/19683];
+        if(pos<tag)pos=UINT32_MAX;
+        int op=2;
+        Trit a=tri[pass[HALF-1]],d=tri[v];
+        if(!((a.z&d.z)|(a.o&d.o))){
+            int either=1023^(a.t|d.t);
+            int y=2*weight[(~a.t&d.t)|(a.t&d.o)]+weight[a.t&d.t];
+            for(int sub=either;;sub=(sub-1)&either){
+                uint32_t id=seen[y+weight[sub]];
+                if(id>=tag&&id<=pos){pos=id;op=1;}
+                if(!sub)break;
+            }
+        }
+        if(pos!=UINT32_MAX){
+            solutions[nr++]=b|seq[pos&65535]|((Bits)op<<(8+2*(HALF-1)));
+            return 1;
+        }
+    }
     for(int m=mask;m;m&=m-1){
         int digit=m&-m,lo=mask&(digit-1),step=weight[digit];
         if((s.o&digit)&&reaches(s,lo,v+step,b))return 1;
@@ -216,7 +236,7 @@ static void descend(int k,Trit s,Bits b){
    only complete failures in this column, charging the same work so
    the finite search visits the same successful paths in order. */
 static void search(int k,Trit s,Bits b){
-    if(k<HALF+2){descend(k,s,b);return;}
+    if(k<HALF+1){descend(k,s,b);return;}
     if(nr>=16||limit<=0)return;
     uint64_t key=(uint64_t)k<<30|(unsigned)s.t<<20|(unsigned)s.o<<10|s.z;
     Miss *m=&misses[(key*11400714819323198485ULL)>>52];
@@ -258,35 +278,66 @@ static int landing(int y){
 static void find(int target,int seed){
     int n=0;stamp++;nr=0;
     if(fitFlags||fastROM)order=(int)(toss()^toss()<<7);
-    for(int i=0;i<(seed<0?8:1);i++){
-        int x=seed<0?legal[slot][i]:seed;q[n++]=x;seen[x]=stamp;seq[x]=x;
-    }
-    for(int j=0;j<(target==PAD?rounds:HALF);j++){
-        int a=pass[j];unsigned char *l=low[a%243],*h=low[a/243];
-        int len=n;
-        Bits bit=1ULL<<(8+2*j);
-        for(int i=0;i<len;i++){
-            int b=q[i];
-            int x=h[b/243]*243+l[b%243];
-            if(seen[x]!=stamp)seen[x]=stamp,seq[x]=seq[b]|bit,q[n++]=x;
-            if(target==PAD && x>32 && x<127 && quiet(slot,x)&&nr<230)solutions[nr++]=seq[b]|bit;
-            x=rot[b];
-            if(seen[x]!=stamp)seen[x]=stamp,seq[x]=seq[b]|(2*bit),q[n++]=x;
-            if(target==PAD && x>32 && x<127 && quiet(slot,x)&&nr<230)solutions[nr++]=seq[b]|(2*bit);
+    /* Backtracking may change only the later columns. Keep the
+       identical forward half, including its traversal order. */
+    static int prev[HALF],base,nq;
+#ifdef _OPENMP
+#pragma omp threadprivate(prev,base,nq)
+#endif
+    int first=seed<0?-1-slot:seed;
+    int fold=(unsigned)target<MEM;
+    if(target!=PAD&&nq&&(!lazy||fold)&&first==base&&
+       !memcmp(prev,pass,(HALF-lazy)*sizeof *prev))n=nq;
+    else{
+        tag+=65536;
+        if(!tag){memset(seen,0,sizeof seen);tag=65536;}
+        for(int i=0;i<(seed<0?8:1);i++){
+            int x=seed<0?legal[slot][i]:seed;
+            seen[x]=tag+n;q[n]=x;seq[n++]=x;
         }
+        lazy=fold;
+        int prior=0;
+        for(int j=0;j<(target==PAD?rounds:HALF-lazy);j++){
+            int a=pass[j];unsigned char *l=low[a%243],*h=low[a/243];
+            int len=n;
+            Bits bit=1ULL<<(8+2*j);
+            for(int i=0;i<prior;i++){
+                unsigned b=q[i];
+                int x=h[b/243]*243+l[b%243];
+                uint32_t id=seen[x];
+                seq[n]=seq[i]|bit;q[n]=x;
+                seen[x]=id<tag?tag+n:id;n+=id<tag;
+            }
+            for(int i=prior;i<len;i++){
+                unsigned b=q[i];
+                int x=h[b/243]*243+l[b%243];
+                uint32_t id=seen[x];
+                seq[n]=seq[i]|bit;q[n]=x;
+                seen[x]=id<tag?tag+n:id;n+=id<tag;
+                if(target==PAD && x>32 && x<127 && quiet(slot,x)&&nr<230)solutions[nr++]=seq[i]|bit;
+                x=rot[b];id=seen[x];
+                seq[n]=seq[i]|(2*bit);q[n]=x;
+                seen[x]=id<tag?tag+n:id;n+=id<tag;
+                if(target==PAD && x>32 && x<127 && quiet(slot,x)&&nr<230)solutions[nr++]=seq[i]|(2*bit);
+            }
+            /* Earlier words already contributed their rotation at
+               the preceding depth. Padding also counts duplicates. */
+            if(target!=PAD)prior=len;
+        }
+        nq=target==PAD?0:n;base=first;memcpy(prev,pass,sizeof prev);
     }
     limit=target==PAD||target==ANY?200000:tight==2?11000:tight?6500:hole?hole!=5?15000:5500:dense?16000:200000;
     if(target>=ROTBYTE){
         int off=toss()%n;
         for(int p=0;p<n&&nr<16;p++){
             int y=q[(p+off)%n];
-            if(rot[y]%256==target-ROTBYTE)solutions[nr++]=seq[y];
+            if(rot[y]%256==target-ROTBYTE)solutions[nr++]=seq[(p+off)%n];
         }
     }else if(target==ANY){
         int off=toss()%n;
         for(int p=0;p<n&&nr<16;p++){
             int y=q[(p+off)%n];
-            if(landing(y))solutions[nr++]=seq[y];
+            if(landing(y))solutions[nr++]=seq[(p+off)%n];
         }
         int i=toss()%nb;
         for(int p=0;p<nb&&nr<4;p++){
@@ -294,7 +345,7 @@ static void find(int target,int seed){
             limit=25000;search(rounds,tri[y],0);
         }
     }else if(target==PAD){
-        for(int p=33;p<=126&&nr<256;p++)if(quiet(slot,p)&&seen[p]==stamp)solutions[nr++]=seq[p];
+        for(int p=33;p<=126&&nr<256;p++)if(quiet(slot,p)&&seen[p]>=tag)solutions[nr++]=seq[seen[p]&65535];
     }else search(rounds,tri[target],0);
 }
 static int row(int cur,int end){
@@ -323,7 +374,7 @@ static int row(int cur,int end){
         int x=b%256;
         for(int i=0;i<rounds;i++){
             int y=(b>>(8+2*i))&3;
-            if(y)pass[i]=x=y==1?op(pass[i],x):ro(x);
+            if(y)pass[i]=x=y==1?low[pass[i]%243][x%243]+243*low[pass[i]/243][x/243]:rot[x];
         }
         assert((v>=ROTBYTE&&ro(x)%256==v-ROTBYTE)||v==ANY||v==x||v==EMPTY||(v==PAD&&quiet(cur,x)));
         /* A jump to the left port's block encrypts ALEFT-7. It

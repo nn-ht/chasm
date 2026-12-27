@@ -3,7 +3,7 @@
    redirects, data and padding. No trial touches live linker state. */
 static int distinctCost,prices[127],unitPrice[127];
 static const char *priceFile;
-static int scheduleCost;
+static int scheduleCost,exactCounts;
 static void readPrices(void){
     for(int i=33;i<=126;i++)unitPrice[i]=prices[i]=1;
     if(!priceFile)return;
@@ -12,15 +12,50 @@ static void readPrices(void){
     char word[12];
     if(fscanf(f,"%11s",word)!=1)error("empty cost file");
     if(!strcmp(word,"schedule")){scheduleCost=1;fclose(f);return;}
-    if((strcmp(word,"sum")&&strcmp(word,"unique")))
-        error("expected sum, unique or schedule in %s",priceFile);
+    exactCounts=!strcmp(word,"counts");
+    if(!exactCounts&&strcmp(word,"sum")&&strcmp(word,"unique"))
+        error("expected sum, unique, counts or schedule in %s",priceFile);
     distinctCost=!strcmp(word,"unique");
     for(int i=33;i<=126;i++){
         if(fscanf(f,"%11s",word)!=1||strlen(word)>5||strspn(word,"0123456789")!=strlen(word)
-            ||(prices[i]=atoi(word))<1||prices[i]>65535)
-            error("expected 94 weights in 1..65535 in %s",priceFile);
+            ||(prices[i]=atoi(word))<1-exactCounts||prices[i]>65535){
+            if(exactCounts)error("expected 94 counts in 0..65535 in %s",priceFile);
+            else error("expected 94 weights in 1..65535 in %s",priceFile);
+        }
     }
     if(fscanf(f,"%11s",word)==1||ferror(f)||fclose(f))error("invalid cost file %s",priceFile);
+}
+/* Positions in a residue class admit the same eight glyphs. Extend
+   a closed thread with a suffix meeting the requested byte counts.
+   An augmenting path may move a glyph to another class. */
+static int placed[94][127],visited[94];
+static int placeGlyph(int q,int epoch){
+    if(visited[q]==epoch)return 0;
+    visited[q]=epoch;
+    for(int k=0;k<8;k++){
+        int x=legal[q][k];
+        if(prices[x]){prices[x]--;placed[q][x]++;return 1;}
+    }
+    for(int k=0;k<8;k++){
+        int x=legal[q][k];
+        for(int p=0;p<94;p++)if(placed[p][x]&&placeGlyph(p,epoch)){
+            placed[p][x]--;placed[q][x]++;return 1;
+        }
+    }
+    return 0;
+}
+static void completeCounts(void){
+    int end=0;
+    for(int x=33;x<=126;x++)end+=prices[x];
+    if(end>MEM)error("glyph counts exceed Malbolge memory");
+    for(int i=0;i<mbSize;i++)if(--prices[image[i]]<0)error("glyph budget exceeded for %c",image[i]);
+    for(int i=mbSize;i<end;i++)
+        if(!placeGlyph(i%94,i+1))error("no legal suffix for these glyph counts");
+    for(;mbSize<end;mbSize++){
+        int *r=placed[mbSize%94],x=33;
+        while(x<=126&&!r[x])x++;
+        assert(x<=126);r[x]--;image[mbSize]=x;
+    }
 }
 static uint64_t imageCost(const unsigned char *b,int len){
     if(!priceFile)return len;
@@ -51,6 +86,10 @@ enum {BANK=256,PATHS=90000};
 typedef struct {int a,k,score,prev;unsigned char ins,data;} Route;
 static unsigned char spell[94][8],cheap[BANK];
 static const int *routePrice;
+/* The high five trits of a source byte are zero. Cache the eight
+   possible low halves together, in spelling order. */
+static unsigned char mixes[94][243][8];
+static int mixHigh[243];
 static void searchBank(Choice *best,Route *pool,int (*slot)[MEM],unsigned char *base,
                        int start,int data,int lock,int slack,int prefix,int eof,int initial){
     /* The final run of equal bytes needs no data after its first
@@ -63,6 +102,8 @@ static void searchBank(Choice *best,Route *pool,int (*slot)[MEM],unsigned char *
     pool[1]=(Route){initial,prefix,0,0,0,0};
     for(int c=start;c<data&&hi>lo&&hi<PATHS;c++){
         int next=hi,p=c-start+data,top=0;
+        int uniform=!priceFile&&!base[c]&&!base[p],rotated[3]={0};
+        unsigned char *ops=spell[c%94],*dataRow=spell[p%94];
         for(int i=lo;i<hi;i++)if(top<pool[i].k)top=pool[i].k;
         for(int i=lo;i<hi;i++){
             int a=pool[i].a,k=pool[i].k;
@@ -91,6 +132,36 @@ static void searchBank(Choice *best,Route *pool,int (*slot)[MEM],unsigned char *
             }
             if(n-k>data-c||k+slack<top)continue;
             int emit=(mu?a:a%256)==src[k].a;
+            /* At equal prices only the first route to each state
+               survives. Rotations and EOF ignore the old accumulator. */
+            if(uniform){
+                int o=k+emit,*row=slot[o%3],score=pool[i].score+2;
+                if(!emit){
+                    const unsigned char *l=mixes[p%94][a%243];
+                    int h=mixHigh[a/243];
+                    for(int j=0;j<8;j++){
+                        int x=h+l[j];
+                        if(!row[x]&&next<PATHS){
+                            row[x]=next;pool[next++]=(Route){x,o,score,i,ops[5],dataRow[j]};
+                        }
+                    }
+                    if(!rotated[k%3]++){
+                        for(int j=0;j<8;j++){
+                            int b=dataRow[j],x=ro(b);
+                            if((!mu||b%3==0)&&!row[x]&&next<PATHS){
+                                row[x]=next;pool[next++]=(Route){x,o,score,i,ops[3],b};
+                            }
+                        }
+                    }
+                }
+                if(!row[a]&&next<PATHS){
+                    row[a]=next;pool[next++]=(Route){a,o,score,i,ops[emit?1:6],0};
+                }
+                if(eof&&!emit&&!row[F]&&next<PATHS){
+                    row[F]=next;pool[next++]=(Route){F,o,score,i,ops[2],0};
+                }
+                continue;
+            }
             for(int j=emit?16:0;j<=16+(eof&&!emit);j++){
                 int ins=spell[c%94][j==17?2:j==16?(emit?1:6):j<8?5:3];
                 if(base[c]&&base[c]!=ins)continue;
@@ -191,9 +262,8 @@ static int allowEOF,padRuns,streamCap,origin;
 static int encrypted,refine,discard,frontier,prospect,packing,launchA,locked;
 static int *feed,aligning,readStop;
 static int ceiling;
-static unsigned short *feedAt;
 #ifdef _OPENMP
-#pragma omp threadprivate(ceiling,tie,allowEOF,padRuns,streamCap,origin,linked,encrypted,refine,discard,frontier,prospect,packing,launchA,locked,feed,aligning,readStop,feedAt)
+#pragma omp threadprivate(prefixWalk,ceiling,tie,allowEOF,padRuns,streamCap,origin,linked,encrypted,refine,discard,frontier,prospect,packing,launchA,locked,feed,aligning,readStop)
 #endif
 static unsigned tieBreak(void){
     tie^=tie<<13;tie^=tie>>17;tie^=tie<<5;return tie;
@@ -228,7 +298,9 @@ static Rank *rankMoves(Rank *p,Rank *temp,int n){
    position. Keep a single list for all distances, storing only
    the instructions that changed the accumulator. */
 typedef struct {int a,read;uint64_t ops,data;} Trail;
-static Trail trails[65536];
+/* Allow a speculative write past a full set of 16-bit keys.
+   Only the first occurrence advances the tail. */
+static Trail trails[65537];
 #ifdef _OPENMP
 #pragma omp threadprivate(trails)
 #endif
@@ -278,8 +350,9 @@ static uint64_t alternatives(const History *r,int lag){
    operand need only leave one common solution for its segment. */
 enum { MATCH_ALL=(1u<<30)-1 };
 static const char variantOp[]="op*/<";
+static const unsigned char variant[128]={['p']=1,['*']=2,['/']=3,['<']=4};
 typedef struct {
-    int word[24],ops[24],read[24],stop,steps,made;
+    int word[24],ops[24],read[24],stop,steps,made,eof;
     unsigned incoming,goal;
     unsigned char mask[24];
     Cell *cells;
@@ -299,11 +372,11 @@ static void permit(Segment *s,int i,unsigned live,int put){
     int old=s->ops[i];
     if(live==MATCH_ALL&&put){
         for(int j=i;j>=s->stop;j--)
-            s->mask[j]=feed&&s->ops[j]==3?8:3+4*(!mu||s->word[j]%3==0)+8*(!feed&&allowEOF);
+            s->mask[j]=feed&&!s->eof&&s->ops[j]==3?8:3+4*(!mu||s->word[j]%3==0)+8*(s->eof);
         permit(s,s->stop-1,live,put);
         return;
     }
-    if(feed&&old==3){
+    if(feed&&!s->eof&&old==3){
         if((planes[s->read[i]]&live)==planes[s->read[i]]){
             s->mask[i]=8;permit(s,i-1,MATCH_ALL,put);
         }
@@ -313,15 +386,17 @@ static void permit(Segment *s,int i,unsigned live,int put){
     unsigned b=planes[v],z=b&1023,y=(b>>10)&1023,x=b>>20;
     unsigned f=live&1023,g=(live>>10)&1023,h=live>>20;
     unsigned pre=(g&(z|y))|(h&x)|(((f&(z|y))|(h&x))<<10)|(((f&z)|(h&y)|(g&x))<<20);
-    for(int q=0;q<5;q++){
-        int op=!q?old:q<=old?q-1:q;
-        s->mask[i]=1<<op;
-        if(!op)permit(s,i-1,live,put);
-        if(op==1&&((pre|(pre>>10)|(pre>>20))&1023)==1023)permit(s,i-1,pre,put);
-        if(op==2&&(!mu||v%3==0)&&(planes[ro(v)]&live)==planes[ro(v)])permit(s,i-1,MATCH_ALL,put);
-        if(op==3&&!feed&&allowEOF&&(planes[F]&live)==planes[F])permit(s,i-1,MATCH_ALL,put);
-        if(op==4&&!put&&(s->goal&live)==s->goal)
-            permit(s,i-1,s->goal,1);
+    int mix=((pre|(pre>>10)|(pre>>20))&1023)==1023;
+    int rotate=(!mu||v%3==0)&&(planes[ro(v)]&live)==planes[ro(v)];
+    int eof=s->eof&&(planes[F]&live)==planes[F];
+    int emit=!put&&(s->goal&live)==s->goal;
+    unsigned choices=1+(mix<<1)+(rotate<<2)+(eof<<3)+(emit<<4);
+    while(choices){
+        unsigned bit=choices&(1u<<old);
+        if(!bit)bit=choices&-choices;
+        choices-=bit;s->mask[i]=bit;
+        unsigned next=bit==1?live:bit==2?pre:bit==16?s->goal:MATCH_ALL;
+        permit(s,i-1,next,put||bit==16);
         if(s->made==64||s->steps<=0)return;
     }
 }
@@ -338,7 +413,7 @@ static void domains(History *r,Cell *dst,int lag,int base,unsigned char *b){
         for(int i=u;i<next&&i<r->k;i++){
             int d=r->cut-lag+i,op=X[(r->cut+i+r->tail[i])%94];
             if(op=='p'||op=='*')
-                mask&=r->set[i].allow[strchr(variantOp,X[(d+r->data[i])%94])-variantOp];
+                mask&=r->set[i].allow[variant[(int)X[(d+r->data[i])%94]]];
         }
         assert(mask);
         for(int i=u;i<next;i++){
@@ -350,7 +425,7 @@ static void domains(History *r,Cell *dst,int lag,int base,unsigned char *b){
             assert(k<5);
             int op=i<r->k?X[(r->cut+i+r->tail[i])%94]:0;
             if(op!='p'&&op!='*')b[d-origin]=code(d,variantOp[k]);
-            if(i<len)mask&=src->allow[strchr(variantOp,X[(d+b[d-origin])%94])-variantOp];
+            if(i<len)mask&=src->allow[variant[(int)X[(d+b[d-origin])%94]]];
             if(i<r->k)r->data[i]=b[d-origin];
             if(i>=len){
                 Cell *z=dst+i-len;
@@ -364,12 +439,15 @@ static void domains(History *r,Cell *dst,int lag,int base,unsigned char *b){
         planes[i]|=1u<<(j+x%3*10);
     int a=r->before,p=r->cursor;
     Segment s={0};
+    /* At EOF every further read yields the same value and leaves
+       the input cursor in place. Earlier reads must stay ordered. */
+    s.eof=feed?aligning==8&&feed[r->cursor]==F:allowEOF;
     s.stop=len>lag?len-lag:0;s.steps=350;s.made=0;s.goal=planes[r->a];
     s.cells=dst+(lag-len+s.stop);
     for(int i=0;i<len;i++){
         int q=r->cut+i,d=q-lag,op=X[(q+r->tail[i])%94];
         int v=s.word[i]=Y[b[d-origin]-33];
-        s.ops[i]=strchr(variantOp,op)-variantOp;
+        s.ops[i]=variant[op];
         if(i==s.stop)s.incoming=planes[a];
         if(i>=s.stop)s.cells[i-s.stop].rem=len-i;
         if(op=='p')a=mixByte(a,v);
@@ -380,33 +458,73 @@ static void domains(History *r,Cell *dst,int lag,int base,unsigned char *b){
     permit(&s,len-1,s.goal,0);
     assert(s.made);
 }
-static int advanceText(History *s,int base,int lag,int want,History *out,int cutoff){
-    unsigned char choices[21][8];
-    static uint64_t viable[65536];
-    static signed char stop[65536];
+static const int trailOp[]={6,5,3,2,1};
+static uint64_t viable[65537];
+static signed char stop[65537];
 #ifdef _OPENMP
 #pragma omp threadprivate(viable,stop)
 #endif
+typedef struct {
+    History *s,*out;
+    int lag,found,limit;
+    unsigned char choices[21][8];
+} Frontier;
+/* Only successful paths need to decode the packed instructions. */
+static int finishTrail(Frontier *f,int k,int x,int p,uint64_t ops,uint64_t data){
+    History *s=f->s,*t=f->out+f->found++;
+    int c=s->pos+k;
+    t->set=s->set;t->flex=s->flex;t->before=s->a;t->cursor=s->read;
+    t->b=s->b;t->cut=s->pos;t->a=x;t->pos=c+2;t->k=k+1;t->read=p;
+    for(int u=0;u<=k;u++){
+        t->tail[u]=spell[(s->pos+u)%94][trailOp[ops&3]];ops>>=2;
+        t->data[u]=u<f->lag?f->choices[u][data&7]:t->tail[u-f->lag];data>>=3;
+    }
+    t->tail[k+1]=spell[(c+1)%94][1];
+    if(f->found==packing)return 1;
+    if(c+3<streamCap){
+        History *u=f->out+f->found++;*u=*t;u->pos++;
+        u->tail[k+1]=spell[(c+1)%94][6];u->tail[k+2]=spell[(c+2)%94][1];
+        if(f->found==packing)return 1;
+    }
+    if(f->limit>k+5)f->limit=k+5;
+    return k<0;
+}
+static inline int addTrail(Frontier *f,int k,int x,int p,int mask,int want,
+                           uint64_t ops,uint64_t data,int until,uint64_t live,int *next){
+    if((x&mask)==want)return finishTrail(f,k,x,p,ops,data);
+    if(k+1>=f->limit)return 0;
+    int key=feed?(x+2531*p)&65535:x;
+    if(f->s->set)stop[*next]=until,viable[*next]=live;
+    trails[*next]=(Trail){x,p,ops,data};
+    *next+=visitA[key]!=turn;
+    visitA[key]=turn;
+    return 0;
+}
+/* Each fixed operand is tried against an entire frontier. */
+static unsigned char operandMix[243][243];
+static int advanceText(History *s,int base,int lag,int want,History *out,int cutoff){
+    Frontier f;
+    f.s=s;f.out=out;f.lag=lag;f.found=0;f.limit=21;
+    int hi=1,mask=mu?-1:255,a=s->a,cursor=s->read;
+    if(f.limit>cutoff-s->pos-1)f.limit=cutoff-s->pos-1;
+    if(f.limit>streamCap-s->pos-2)f.limit=streamCap-s->pos-2;
+    if(f.limit<0)return 0;
+    if((a&mask)==want){finishTrail(&f,-1,a,cursor,0,0);return f.found;}
     stop[0]=-1;viable[0]=~0ULL;
-    static const int cmd[]={6,5,3,2,1};
-    int hi=1,found=0,limit=21;
-    int a=s->a;
-    trails[0]=(Trail){a,s->read,0,0};turn++;
-    visitA[feed?(a+2531*s->read)&65535:a]=turn;
-    if(limit>cutoff-s->pos-1)limit=cutoff-s->pos-1;
-    if(limit>streamCap-s->pos-2)limit=streamCap-s->pos-2;
-    for(int k=-1;k<limit;k++){
+    trails[0]=(Trail){a,cursor,0,0};turn++;
+    visitA[feed?(a+2531*cursor)&65535:a]=turn;
+    for(int k=0;k<f.limit;k++){
         int next=hi,c=s->pos+k,d=c-lag,count=1,v[8];
-        Cell *cell=k>=0&&k<lag&&s->set&&s->set[k].rem?s->set+k:NULL;
+        Cell *cell=k<lag&&s->set&&s->set[k].rem?s->set+k:NULL;
         uint64_t options[5];
         int until=cell?k+cell->rem:0;
         if(cell){
             count=0;
             for(int j=0;j<5;j++)if(cell->allow[j]){
-                int b=choices[k][count]=spell[d%94][cmd[j]];
+                int b=f.choices[k][count]=spell[d%94][trailOp[j]];
                 options[count]=cell->allow[j];v[count++]=Y[b-33];
             }
-        }else if(k>=0&&k<lag){
+        }else if(k<lag){
             int mask=lag<=16?(s->flex>>(4*(lag-1-k)))&15:0;
             int dead=0;
             if(!mask&&d>base+discard&&d>=locked){
@@ -421,71 +539,49 @@ static int advanceText(History *s,int base,int lag,int want,History *out,int cut
             if(mask){
                 count=0;
                 for(int j=0;j<4;j++)if(mask>>j&1){
-                    int b=choices[k][count]=spell[d%94][cmd[j]];
+                    int b=f.choices[k][count]=spell[d%94][trailOp[j]];
                     v[count++]=Y[b-33];
                 }
             }else for(int j=0;j<count;j++){
-                int b=count==1?s->b[d-origin]:spell[d%94][count==8?j:cmd[j]];
-                choices[k][j]=b;
+                int b=count==1?s->b[d-origin]:spell[d%94][count==8?j:trailOp[j]];
+                f.choices[k][j]=b;
                 v[j]=d<locked?(encrypted&&d>=encrypted?Y[b-33]:b):d<base-1?b:Y[b-33];
             }
         }
+        uint64_t bit=1ULL<<(2*k);
         for(int i=0;i<hi;i++){
             Trail r=trails[i];
-            if(k>=lag)v[0]=Y[spell[d%94][cmd[r.ops>>(2*(k-lag))&3]]-33];
-            int ch=feed?feed[r.read]:allowEOF?F:-1;
-            if(feed&&readStop&&r.read+1>=readStop)ch=-1;
-            int last=k<0?0:count+(!i||k>=lag?count:0)+(ch>=0&&(!i||feed));
-            for(int h=k>=0;h<=last;h++){
-                int op=0,x=r.a,p=r.read,j=0;
-                if(h&&h<=count){
-                    j=h-1;op=1;x=low[r.a%243][v[j]]+243*low[r.a/243][0];
-                }else if(h&&h<=count*2&&(!i||k>=lag)){
-                    j=h-count-1;op=2;
+            if(k>=lag)v[0]=Y[spell[d%94][trailOp[r.ops>>(2*(k-lag))&3]]-33];
+            uint64_t live=cell&&stop[i]==until?viable[i]:~0ULL;
+            unsigned a=r.a;
+            int high=mixHigh[a/243];
+            const unsigned char *l=low[a%243];
+            for(int j=0;j<count;j++){
+                uint64_t open=cell?live&options[j]:live;
+                if(open&&addTrail(&f,k,high+l[v[j]],r.read,mask,want,r.ops|bit,
+                   r.data|((uint64_t)j<<(3*k)),until,open,&next))return f.found;
+            }
+            if(!i||k>=lag||(aligning>=4&&feed&&r.read!=s->read)){
+                for(int j=0;j<count;j++){
                     if(mu&&v[j]%3)continue;
-                    x=ro(v[j]);
-                }else if(h){op=3;x=ch;p+=feed&&x!=F;}
-
-                int hit=(mu?x:x%256)==want;
-                int key=feed?(x+2531*p)&65535:x;
-                if(!hit&&visitA[key]==turn)continue;
-                uint64_t live=~0ULL;
-                if(cell){
-                    if(stop[i]==until)live=viable[i];
-                    if((op==1||op==2)&&!(live&=options[j]))continue;
+                    uint64_t open=cell?live&options[j]:live;
+                    if(open&&addTrail(&f,k,ro(v[j]),r.read,mask,want,r.ops|(2*bit),
+                       r.data|((uint64_t)j<<(3*k)),until,open,&next))return f.found;
                 }
-                uint64_t ops=r.ops;
-                uint64_t data=r.data;
-                if(k>=0){
-                    ops|=(uint64_t)op<<(2*k);
-                    data|=(uint64_t)j<<(3*k);
-                }
-                if(!hit){
-                    visitA[key]=turn;
-                    if(s->set)stop[next]=until,viable[next]=live;
-                    trails[next++]=(Trail){x,p,ops,data};continue;
-                }
-                History *t=out+found++;
-                t->set=s->set;t->flex=s->flex;t->before=s->a;t->cursor=s->read;
-                t->b=s->b;t->cut=s->pos;t->a=x;t->pos=c+2;t->k=k+1;t->read=p;
-                for(int u=0;u<=k;u++){
-                    t->tail[u]=spell[(s->pos+u)%94][cmd[ops&3]];ops>>=2;
-                    t->data[u]=u<lag?choices[u][data&7]:t->tail[u-lag];data>>=3;
-                }
-                t->tail[k+1]=spell[(c+1)%94][1];
-                if(found==packing)return found;
-                if(c+3<streamCap){
-                    History *u=out+found++;*u=*t;u->pos++;
-                    u->tail[k+1]=spell[(c+1)%94][6];u->tail[k+2]=spell[(c+2)%94][1];
-                    if(found==packing)return found;
-                }
-                if(k<0)return found;
-                if(limit>k+5)limit=k+5;
+            }
+            /* A read either hits or reaches the same new state for
+               every old accumulator. Only the newest cursor is live. */
+            if(feed?r.read>=cursor:!i&&allowEOF){
+                int ch=feed?feed[r.read]:F;
+                if(feed&&readStop&&r.read+1>=readStop)ch=-1;
+                if(ch>=0&&addTrail(&f,k,ch,r.read+(feed&&ch!=F),mask,want,
+                   r.ops|(3*bit),r.data,until,live,&next))return f.found;
+                if(ch<0||(ch&mask)!=want)cursor=r.read+1;
             }
         }
         hi=next;
     }
-    return found;
+    return f.found;
 }
 /* Several instructions can spell the same output byte while
    leaving different operands. Keep all hits in a packed beam. */
@@ -493,17 +589,26 @@ static inline void stepText(int *next,int i,int byte,int op,int x,int read,int k
     if(visitA[key]==turn&&!keep)return;
     if(*next>=MEM*12){*next=MEM*12+1;return;}
     visitA[key]=turn;
-    if(feed)feedAt[*next]=read;
-    bfs[(*next)++]=(Step){x,i,byte,op};
+    bfs[(*next)++]=(Step){x,i,byte,op,read};
 }
-static int extendText(History *s,int base,int lag,int want,History *out,int cutoff){
+static int extendText(History *s,int base,int lag,int want,History *out,int cutoff,int *draws){
     int joined=padRuns>=JOIN,fan=packing?packing:joined?10:FAN;
     int lo=0,hi=1,found=0;
-    bfs[0]=(Step){s->a,-1,0,0};
-    if(feed)feedAt[0]=s->read;
+    bfs[0]=(Step){s->a,-1,0,0,s->read};
     for(int k=0;k<=24&&k<=lag+prospect&&s->pos+k+1<streamCap;k++){
         int next=hi,c=s->pos+k,d=c-lag;
         if(c>=cutoff||(joined&&found&&k>out->k+4)||(packing&&found&&k>out->k+6))break;
+        if(!k&&(packing||joined)&&(mu?s->a:s->a%256)==want){
+            History *t=out;
+            t->read=t->cursor=s->read;t->a=t->before=s->a;
+            t->set=s->set;t->flex=s->flex;t->b=s->b;
+            t->pos=c+1;t->cut=c;t->k=0;t->tail[0]=spell[c%94][1];
+            if(fan>1&&c+2<streamCap){
+                t[1]=*t;t[1].pos++;t[1].tail[0]=spell[c%94][6];
+                t[1].tail[1]=spell[(c+1)%94][1];return 2;
+            }
+            return 1;
+        }
         /* D never turns back. Behind C we can respell any calculation
            whose result is overwritten before the next output. */
         int dead=0,first=1;
@@ -521,16 +626,52 @@ static int extendText(History *s,int base,int lag,int want,History *out,int cuto
             b[j]=d<locked?s->b[d-origin]:fixed?prefixWalk.raw[d]:d<base?spell[d%94][j]:dead?code(d,"op*/"[j]):s->b[d-origin];
             v[j]=d<locked?(encrypted&&d>=encrypted?Y[b[j]-33]:b[j]):fixed?prefixWalk.ram[d]:d<base-1?b[j]:Y[b[j]-33];
         }
-        for(int j=0;j<4;j++)op[j]=code(c,"p*o/"[j]);
+        op[0]=spell[c%94][5];op[1]=spell[c%94][3];op[2]=spell[c%94][6];op[3]=spell[c%94][2];
+        /* Most layers have one fixed operand. Compute its rotation
+           once. Without a cursor, repeats merge unless we keep hits. */
+        int plain=choices==1&&k<lag&&v[0]<243;
+        int all=packing||joined,mask=mu?-1:255;
+        int rot=plain&&(!mu||v[0]%3==0)?ro(v[0]):-1;
+        int repeat=all&&rot>=0&&(rot&mask)==want;
+        /* At the last frontier only hits can be observed. Packed
+           searches retain every hit, including duplicate states. */
+        int final=packing&&hi<MEM*2&&(k+1==lag+prospect||k==23||
+                 c+2>=cutoff||c+3>=streamCap||(found&&k+1>=out->k+6));
+        int previous=-1,root=-1,lastOp=0;
+        if(packing&&found&&k>=out->k+6)choices=0;
         turn++;
+        /* Until a hit, a fixed operand with no input cursor
+           needs only the accumulator to identify a successor. */
+        if(choices&&plain&&all&&!feed&&d>=base&&hi<MEM*2){
+            int i=lo;
+            const unsigned char *mix=operandMix[v[0]];
+            while(i<hi&&(bfs[i].a&mask)!=want){
+                unsigned a=bfs[i].a;
+                int x=mix[a%243]+mixHigh[a/243];
+                bfs[next]=(Step){x,i,b[0],op[0],s->read};
+                next+=(visitA[x]!=turn)|((x&mask)==want);visitA[x]=turn;
+                if(rot>=0&&(first||repeat))
+                    stepText(&next,i,b[0],op[1],rot,s->read,rot,repeat);
+                bfs[next]=(Step){a,i,b[0],op[2],s->read};
+                next+=visitA[a]!=turn;visitA[a]=turn;
+                if(first&&allowEOF)stepText(&next,i,b[0],op[3],F,s->read,F,(F&mask)==want);
+                i++;first=0;
+            }
+            if(!packing){
+                *draws+=i-lo;
+                for(int z=lo;z<i;z++)tieBreak();
+            }
+            if(i>lo){previous=s->read;final=0;}
+            lo=i;
+        }
         for(int i=lo;i<hi;i++){
-            int a=bfs[i].a;
-            if((mu?a:a%256)==want){
+            unsigned a=bfs[i].a;
+            if((int)(a&mask)==want){
                 History *t=out+found++;
-                if(feed)t->read=feedAt[i];
+                t->read=bfs[i].read;
                 t->set=s->set;t->flex=s->flex;t->before=s->a;t->cursor=s->read;
                 t->b=s->b;t->cut=s->pos;t->a=a;t->pos=c+1;t->k=k;
-                t->tail[k]=code(c,'<');
+                t->tail[k]=spell[c%94][1];
                 for(int u=i,j=k-1;u;u=bfs[u].prev,j--){
                     t->tail[j]=bfs[u].op;t->data[j]=bfs[u].byte;
                 }
@@ -540,30 +681,61 @@ static int extendText(History *s,int base,int lag,int want,History *out,int cuto
                 for(int z=1;z<=pads&&found<fan&&k+z<=24&&c+z+1<streamCap;z++){
                     History *u=out+found++;
                     *u=*t;u->pos+=z;
-                    for(int j=0;j<z;j++)u->tail[k+j]=code(c+j,'o');
-                    u->tail[k+z]=code(c+z,'<');
+                    for(int j=0;j<z;j++)u->tail[k+j]=spell[(c+j)%94][6];
+                    u->tail[k+z]=spell[(c+z)%94][1];
                 }
                 if(found==fan||!k)return found;
+                if(packing&&k>=out->k+6)choices=0;
                 continue;
             }
-            if(!choices||(packing&&found&&k>=out->k+6))continue;
+            if(!choices)continue;
             /* Rotation and input are independent of the previous A.
                Explore them just once per frontier. */
-            int start=packing?0:tieBreak()%8;
-            int read=feed?feedAt[i]:0,ch=feed?feed[read]:F;
+            int start=0;
+            if(!packing){(*draws)++;start=tieBreak()%8;}
+            int read=bfs[i].read,ch=feed?feed[read]:F;
             if(feed&&readStop&&read+1>=readStop)ch=-1;
             int byInput=prospect&&feed&&ch>=0&&ch!=F;
             int bias=byInput?2531*read:0;
-            int all=packing||joined;
+            if((found&&joined&&k>=out->k+4)||c+2>=streamCap)continue;
+            if(final&&plain){
+                int x=operandMix[v[0]][a%243]+mixHigh[a/243];
+                if((x&mask)==want)bfs[next++]=(Step){x,i,b[0],op[0],read};
+                if(repeat)bfs[next++]=(Step){rot,i,b[0],op[1],read};
+                if((feed?ch>=0:first&&allowEOF)&&(ch&mask)==want)
+                    bfs[next++]=(Step){ch,i,b[0],op[3],read+(ch!=F)};
+                first=0;continue;
+            }
+            if(plain&&next<=MEM*12-4){
+                int x=operandMix[v[0]][a%243]+mixHigh[a/243];
+                int key=(bias+x)&65535;
+                bfs[next]=(Step){x,i,b[0],op[0],read};
+                next+=(visitA[key]!=turn)|(all&&((x&mask)==want));
+                visitA[key]=turn;
+                if(rot>=0&&(read!=previous||repeat))
+                    stepText(&next,i,b[0],op[1],rot,read,(bias+rot)&65535,all&&(rot&mask)==want);
+                key=(bias+a)&65535;
+                bfs[next]=(Step){a,i,b[0],op[2],read};
+                next+=visitA[key]!=turn;
+                visitA[key]=turn;
+                if(feed?ch>=0&&(read!=previous||(all&&(ch&mask)==want)):first&&allowEOF)
+                    stepText(&next,i,b[0],op[3],ch,read+(ch!=F),(bias+ch+byInput*2531)&65535,
+                             all&&(ch&mask)==want);
+                previous=read;first=0;continue;
+            }
             if(k>=lag){
-                int w=i;
-                for(int e=1;e<lag;e++)w=bfs[w].prev;
-                b[0]=bfs[w].op;v[0]=Y[b[0]-33];
+                if(lag==1||root!=bfs[i].prev){
+                    root=bfs[i].prev;
+                    int w=i;
+                    for(int e=1;e<lag;e++)w=bfs[w].prev;
+                    lastOp=bfs[w].op;
+                }
+                b[0]=lastOp;v[0]=Y[lastOp-33];
             }
             for(int j=0;j<choices;j++){
                 int t=!fixed&&d<base?(j+start)%8:j;
                 int y=v[t],byte=b[t];
-                int x=y<243?low[a%243][y]+243*low[a/243][0]:mixByte(a,y);
+                int x=y<243?low[a%243][y]+mixHigh[a/243]:mixByte(a,y);
                 stepText(&next,i,byte,op[0],x,read,(bias+x)&65535,all&&(mu?x:x%256)==want);
                 if(j&&(feed||!first))continue;
                 x=ro(y);
@@ -584,14 +756,30 @@ static int extendText(History *s,int base,int lag,int want,History *out,int cuto
 }
 /* Before D arrives, each instruction killed by a reset can still
    supply several operands. Reward that freedom in a second beam. */
-static int flexibility(History *r,int lag,int base){
-    int slots=0,dead=0;
-    for(int q=r->pos-1;q>=r->pos-lag&&q>=base;q--){
-        int x=X[((q<r->cut?r->b[q-origin]:r->tail[q-r->cut])+q)%94];
-        if(x=='<')dead=0;
-        else{
-            slots+=dead;
-            if(x=='*'||x=='/')dead=1;
+/* All children of one parent share the bytes before its last
+   write. Score that prefix only once, for all possible tail lengths. */
+typedef struct {unsigned char *b;int prefix[26];} Freedom;
+static int flexibility(Freedom *f,History *r,int lag,int base){
+    int len=r->pos-r->cut;
+    if(f->b!=r->b){
+        int slots=0,dead=0;
+        f->b=r->b;
+        for(int i=lag;i>0;i--){
+            if(i<=25)f->prefix[i]=slots;
+            int q=r->cut-lag+i-1;
+            if(q<base)continue;
+            int x=X[(r->b[q-origin]+q)%94];
+            if(x=='<')dead=0;
+            else{slots+=dead;dead|=x=='*'||x=='/';}
+        }
+    }
+    int slots=len<lag?f->prefix[len]:0;
+    int start=len>lag?len-lag:0;
+    for(int i=r->k-1;i>start;i--){
+        int x=X[(r->cut+i+r->tail[i])%94];
+        if(x=='*'||x=='/'){
+            if(len<lag&&discard&&r->cut==base+discard)slots++;
+            return slots+i-start;
         }
     }
     return slots;
@@ -638,6 +826,98 @@ static int *copyRun(void){
     for(int i=n-1;i-->0;)if(!plan[i])plan[i]=-abs(plan[i+1]);
     return plan;
 }
+/* An input byte need not be consumed on the earliest matching
+   write. Price the remaining common subsequence at each read cursor,
+   discounting skips which often fit in otherwise idle cells. */
+static uint16_t *credits(int *stride){
+    if(!feed)return NULL;
+    int m=0;
+    while(m<MEM&&feed[m]>=0&&feed[m]!=F)m++;
+    if(!m||(size_t)n*(m+1)>25000000)return NULL;
+    *stride=m+1;
+    uint16_t *a=allocate(n*(m+1),sizeof *a);
+    for(int i=n-1;i-->0;){
+        int w=i&&src[i].a==src[i-1].a?0:aligning==3?13:aligning==6?5:aligning>=7?16:9;
+        uint16_t *p=a+i*(m+1),*q=p+m+1;
+        for(int j=m;j-->0;){
+            /* A calculation that discards A can absorb a read.
+               Allow one such skip per change and charge the rest. */
+            int h=p[j+1]-(aligning>=7?4:2);
+            if(aligning>=7&&w&&h<q[j+1])h=q[j+1];
+            if(h<q[j])h=q[j];
+            if(src[i].a==feed[j]&&w+q[j+1]>h)h=w+q[j+1];
+            p[j]=h>UINT16_MAX?UINT16_MAX:h;
+        }
+    }
+    return a;
+}
+/* Forward beams often differ only at the far end of the gap.
+   D can inspect at most 24 bytes before a write. One further fact
+   matters: whether the next reset precedes the next write. */
+typedef struct {int row,id,start,count,span,limit,draws;} Prefix;
+static int resetFirst(const History *h,int gap){
+    for(int q=h->pos-gap;q<h->pos;q++){
+        int op=X[(q+h->b[q-origin])%94];
+        if(op=='<')break;
+        if(op=='*'||op=='/')return 1;
+    }
+    return 0;
+}
+static int samePrefix(History *a,History *b,int lag,int span){
+    if(a->pos!=b->pos||a->a!=b->a||a->read!=b->read)return 0;
+    int offset=a->pos-lag-origin;
+    if(memcmp(a->b+offset,b->b+offset,span))return 0;
+    /* A refined path may allow alternative glyphs. The choices in
+       the inspected span must agree, including linked segments. */
+    if(a->set&&memcmp(a->set,b->set,span*sizeof *a->set))return 0;
+    if(span&&lag<=16&&((a->flex^b->flex)>>(4*(lag-span))))return 0;
+    if(span==lag||!span||X[(a->b[offset+span-1]+a->pos-lag+span-1)%94]=='<')return 1;
+    return resetFirst(a,lag-span)==resetFirst(b,lag-span);
+}
+/* A glyph has zero upper half. Track possible upper halves of A
+   under mixes, rotations and EOF, including any prefix operands. */
+static void streamHigh(unsigned char *high,int base,int lag,int joined){
+    high[0]=high[81]=high[162]=high[242]=1;
+    if(joined){
+        high[prefixWalk.a/243]=1;
+        for(int i=base-lag;i<base;i++){
+            int v=prefixWalk.raw[i]?prefixWalk.ram[i]:0;
+            high[ro(v)/243]=1;
+            for(int j=0;j<243;j++)if(high[j])high[low[j][v/243]]=1;
+        }
+    }
+    /* After one mix against zero, further mixes alternate. */
+    for(int j=0;j<243;j++)if(high[j]){
+        int k=low[j][0];
+        high[k]=high[low[k][0]]=1;
+    }
+}
+/* Relax the last three cells before a write. After the last reset
+   of A only mixes and spacers matter. Allow any emitted operation
+   to supply each encrypted operand, independently of its history. */
+static int mixPath(int a,int pos,int end,int y,int mask){
+    if((a&mask)==y)return 1;
+    for(int i=pos;i<=end;i++)for(int j=0;j<5;j++){
+        int v=Y[spell[i%94][trailOp[j]]-33];
+        if(mixPath(mixByte(a,v),i+1,end,y,mask))return 1;
+    }
+    return 0;
+}
+static int changeCost(int d,int x,int y,int base,const unsigned char *high){
+    if((unsigned)x>255||(unsigned)y>255)return 1;
+    int mask=mu?-1:255;
+    for(int k=1;k<=3;k++){
+        int p=d+1-k;
+        if(p<base||mixPath(F,p+1,d,y,mask))return k;
+        for(int j=0;j<5;j++){
+            int v=Y[spell[p%94][trailOp[j]]-33];
+            if((!mu||v%3==0)&&mixPath(ro(v),p+1,d,y,mask))return k;
+            for(int z=x;z<MEM;z+=mu?MEM:256)
+                if(high[z/243]&&mixPath(mixByte(z,v),p+1,d,y,mask))return k;
+        }
+    }
+    return 4;
+}
 static void overlap(Choice *best,int base,int lag,unsigned seed,int skip,int width){
     /* Keep only the active suffix per history. Every prefix
        behind the data cursor is immutable. */
@@ -647,6 +927,21 @@ static void overlap(Choice *best,int base,int lag,unsigned seed,int skip,int wid
     int start=joined?prefixWalk.k:0,need=n-1-start;
     for(int i=start+1;i<n-1;i++)need+=src[i].a!=src[i-1].a;
     if((!mu||n<=9000)&&base+need+1>stride)return;
+    /* Work backwards from the last legal write. A late write
+       leaves fewer cells in which to produce the next byte. */
+    int last[9000];
+    int bounded=golf&&best->len&&!priceFile&&!feed&&!locked&&!aligning&&skip>=0&&n>1025&&n<=9000;
+    if(bounded){
+        unsigned char high[243]={0};
+        streamHigh(high,base,lag,joined);
+        int end=best->len-2;
+        for(int i=n-2;i>=start;i--){
+            if(end<base)return;
+            last[i]=end--;
+            if(i>start&&src[i-1].a!=src[i].a)
+                end-=changeCost(end-lag,src[i-1].a,src[i].a,base,high);
+        }
+    }
     History *beam=allocate(width*(1+fan),sizeof *beam),*out=beam+width;
     unsigned char *storage=allocate(2*width,stride);
     assert(lag>0&&lag<=base);
@@ -654,10 +949,12 @@ static void overlap(Choice *best,int base,int lag,unsigned seed,int skip,int wid
     Cell *sets=linked&&lag<=16?allocate(2*width*lag,sizeof *sets):NULL;
     beam->set=sets;
     Rank *rank=allocate(2*width*fan,sizeof *rank);
+    enum { WAYS=4, HASH_SIZE=512 };
+    Prefix *cache=((packing&&padRuns==4)||joined)&&lag>=7?allocate(HASH_SIZE*WAYS,sizeof *cache):NULL;
     /* Once D has passed a block, every future beam leaves that block
        in storage untouched. Keep its slot number instead of copying
        the entire prefix into every descendant. */
-    enum { BLOCK=128 };
+    enum { BLOCK=64 };
     int rows=2*width,done=0;
     int *parent=allocate(rows*(stride/BLOCK+1),sizeof *parent),*slot=parent;
     tie=seed;
@@ -680,7 +977,9 @@ static void overlap(Choice *best,int base,int lag,unsigned seed,int skip,int wid
     }
     /* Every remaining byte needs a write, each change of value at
        least one more instruction. Stop when no path can improve. */
-    int *plan=aligning?copyRun():NULL,aligned=aligning!=2||!plan;
+    int cols=0;
+    uint16_t *credit=aligning>=3?credits(&cols):NULL;
+    int *plan=aligning&&aligning<3?copyRun():NULL,aligned=aligning!=2||!plan;
     /* A whole run of copies can stay in the current beam buffer. */
     int bank=start%2;
     /* D never goes backwards. Every 512 writes commit a shared
@@ -707,6 +1006,7 @@ static void overlap(Choice *best,int base,int lag,unsigned seed,int skip,int wid
             done+=BLOCK;slot+=rows;
             for(int j=0;j<rows;j++)slot[j]=j;
         }
+        if(bounded&&lower>last[i]){size=0;break;}
         lower+=need+1;
         if((!frozen&&lower>stride)||(ceiling&&lower>=ceiling)){size=0;break;}
         if(best->len&&!priceFile&&(golf?lower>best->len:
@@ -736,9 +1036,47 @@ static void overlap(Choice *best,int base,int lag,unsigned seed,int skip,int wid
         for(int hold=!aligned;hold>=0&&!count;hold--){
             if(!aligned)readStop=hold;
             for(int j=0;j<size;j++){
-                int m=frontier&&(!joined||beam[j].pos-lag>=base)?
-                    advanceText(beam+j,base-(skip<0),lag,src[i].a,out+count,cutoff):
-                    extendText(beam+j,base-(skip<0),lag,src[i].a,out+count,cutoff);
+                History *h=beam+j;
+                int fast=frontier&&(!joined||h->pos-lag>=base),m=0;
+                Prefix *p=NULL;
+                int row=2*i+hold+1,hit=0;
+                if(cache&&(!joined||h->pos-lag>=base)&&(mu?h->a:h->a%256)!=src[i].a){
+                    unsigned u=(unsigned)h->pos*127+h->a*1741u+193u*h->read;
+                    int d=h->pos-lag-origin;
+                    for(int t=0;t<2;t++)u=(u^h->b[d+t])*16777619u;
+                    Prefix *bucket=cache+((u^(u>>16))&(HASH_SIZE-1))*WAYS;
+                    p=bucket;
+                    for(int t=0;t<WAYS;t++){
+                        Prefix *q=bucket+t;
+                        if(q->row!=row){p=q;break;}
+                        if((!joined||q->limit==cutoff)&&samePrefix(h,beam+q->id,lag,q->span)){p=q;hit=1;break;}
+                        if(q->id<p->id)p=q;
+                    }
+                }
+                /* The cutoff only tightens within a row. A cached
+                   search therefore covers every admissible hit. */
+                if(hit){
+                    /* After D reaches the stream the draw no longer
+                       changes the operand order. Preserve the sequence
+                       used later for ranking, including on cache hits. */
+                    for(int k=0;k<p->draws;k++)tieBreak();
+                    for(;m<p->count&&h->pos+out[p->start+m].k<cutoff;m++){
+                        History *q=out+count+m;
+                        *q=out[p->start+m];q->b=h->b;q->set=h->set;q->flex=h->flex;
+                    }
+                }else{
+                    int draws=0;
+                    m=fast?advanceText(h,base-(skip<0),lag,src[i].a,out+count,cutoff):
+                        extendText(h,base-(skip<0),lag,src[i].a,out+count,cutoff,&draws);
+                    if(p){
+                        int span=fast?21:24;
+                        if(m==fan)span=out[count+m-1].k;
+                        else if(m)span=out[count].k+(fast||joined?4:6);
+                        if(span>=cutoff-h->pos)span=cutoff-h->pos-1;
+                        if(span<0)span=0;
+                        *p=(Prefix){row,j,count,m,span<lag?span:lag,cutoff,draws};
+                    }
+                }
                 if(packing&&m){
                     int cap=out[count].pos+(frontier?4:6);
                     if(cap<cutoff)cutoff=cap;
@@ -750,14 +1088,15 @@ static void overlap(Choice *best,int base,int lag,unsigned seed,int skip,int wid
         need-=1+(i<n-2&&src[i].a!=src[i+1].a);
         if(!count&&frontier){
             for(int j=0;j<size;j++)
-                count+=extendText(beam+j,base-(skip<0),lag,src[i].a,out+count,streamCap);
+                count+=extendText(beam+j,base-(skip<0),lag,src[i].a,out+count,streamCap,&(int){0});
             for(int j=0;j<count;j++)out[j].set=NULL;
         }
         if(!count){size=0;break;}
+        Freedom freedom={0};
         for(int j=0;j<count;j++){
-            int bonus=padRuns>JOIN?padRuns*flexibility(out+j,lag,base):0;
+            int bonus=padRuns>JOIN?padRuns*flexibility(&freedom,out+j,lag,base):0;
             if(refine){
-                bonus+=300*flexibility(out+j,lag,base);
+                bonus+=(aligning>=7?450:aligning>=5?100*aligning:300)*flexibility(&freedom,out+j,lag,base);
                 History *r=out+j;
                 int q=r->pos-lag;
                 if(q>=base&&q>=locked&&i+2<n){
@@ -767,21 +1106,33 @@ static void overlap(Choice *best,int base,int lag,unsigned seed,int skip,int wid
                         (feed&&feed[r->read]==wanted))bonus+=4200;
                 }
             }
+            if(credit&&out[j].read<cols)bonus+=1024*credit[(i+1)*cols+out[j].read];
             if(!aligned)bonus-=8000*out[j].read;
             rank[j]=(Rank){j,4096*(out[j].pos-origin)-bonus+(int)(tieBreak()%((padRuns==1||padRuns>=3)?3500:6400))};
         }
         Rank *ordered=rankMoves(rank,rank+width*fan,count);
         size=0;turn++;bank^=1;
+        /* Keep different read cursors in contention even when a
+           single accumulator has many spellings at the same cost. */
+        unsigned char bucket[2048];
+        if(aligning>=4)memset(bucket,0,sizeof bucket);
         for(int h=0;h<count&&size<width;h++){
             History *r=out+ordered[h].id;
+#ifdef __GNUC__
+            if(h+7<count)__builtin_prefetch(out+ordered[h+7].id);
+#endif
             if(padRuns){
                 /* Only the last lag glyphs can still reach D. */
                 unsigned u=r->pos*127u+r->a*1741u+(feed?193u*r->read:0);
-                for(int j=r->pos-(packing&&lag>24?24:lag);j<r->pos;j++)
-                    u=(u^(j<r->cut?r->b[j-origin]:r->tail[j-r->cut]))*16777619u;
+                unsigned group=u&2047;
+                if(aligning>=4&&bucket[group]>=(aligning==4?4:12))continue;
+                int j=r->pos-(packing&&lag>24?24:lag);
+                for(;j<r->cut;j++)u=(u^r->b[j-origin])*16777619u;
+                for(;j<r->pos;j++)u=(u^r->tail[j-r->cut])*16777619u;
                 u=(u^(u>>16))&65535;
                 if(visitA[u]==turn)continue;
                 visitA[u]=turn;
+                if(aligning>=4)bucket[group]++;
             }
             int j=size++;
             unsigned char *b=storage+(bank*width+j)*stride;
@@ -815,8 +1166,8 @@ static void overlap(Choice *best,int base,int lag,unsigned seed,int skip,int wid
         bytes[end]=code(end,'v');
         offer(best,bytes,end+1,end-base+1+(joined?prefixWalk.cost:1+skip+(base-lag>skip+1)));
     }
-    free(sets);free(frozen);free(plan);readStop=origin=0;
-    free(parent);free(joinedBytes);free(rank);free(storage);free(beam);
+    free(credit);free(sets);free(frozen);free(plan);readStop=origin=0;
+    free(cache);free(parent);free(joinedBytes);free(rank);free(storage);free(beam);
 }
 /* Short literals can use the six-cell tail of the machine's initial
    memory. Try short straight-line code with up to two seed glyphs
@@ -876,29 +1227,7 @@ static void tailText(Choice *best,int prefix){
 /* Search compact, interleaved code and data. A path binds each source
    glyph once and separately tracks its run-time value. Reject paths
    leaving the assigned window or fetching non-graphic instructions. */
-typedef struct {int key,from,ins,b,value,order;} Edge;
-static int edgeOrder(const void *p,const void *q){
-    const Edge *a=p,*b=q;return a->key==b->key?a->order-b->order:a->key-b->key;
-}
-/* Only the best width paths survive. Partition off the rest before
-   sorting, using the same total order in both operations. */
-static void selectEdges(Edge *a,int n,int width){
-    int lo=0,hi=n-1;
-    while(hi-lo>2*width){
-        int i=lo,j=hi;
-        Edge pivot=a[(lo+hi)/2];
-        while(i<=j){
-            while(edgeOrder(a+i,&pivot)<0)i++;
-            while(edgeOrder(a+j,&pivot)>0)j--;
-            if(i<=j){Edge tmp=a[i];a[i++]=a[j];a[j--]=tmp;}
-        }
-        if(width<=j+1)hi=j;
-        else if(width>=i)lo=i;
-        else break;
-    }
-    qsort(a+lo,hi-lo+1,sizeof *a,edgeOrder);
-    if(lo)qsort(a,width,sizeof *a,edgeOrder);
-}
+typedef struct {int value;unsigned short from,b;unsigned char ins;} Edge;
 static void assignG(Walk *s,int p,int b){
     s->ram[p]=s->raw[p]=b;s->cost+=prices[b];s->used++;
     if(p>=s->len)s->len=p+1;
@@ -907,6 +1236,7 @@ static void weave(Choice *best,int cap,int width,unsigned seed,int tail){
     tie=seed;
     Walk *storage=allocate(2*width,sizeof *storage),*beam=storage,*out=beam+width;
     Edge *edges=allocate(34*width,sizeof *edges);
+    Rank *rank=allocate(68*width,sizeof *rank);
     int count=1,*hash=allocate(65536,sizeof *hash);
 
     int filler[WINDOW]={0},total=0;
@@ -938,7 +1268,22 @@ static void weave(Choice *best,int cap,int width,unsigned seed,int tail){
             s->raw[p]=1;s->ram[p]=mixByte(s->ram[p-1],s->ram[p-2]);
         }
     }
+    /* With no instruction jumps the remaining columns must hold
+       every write, each change of A and the halt. Stop only when
+       the entire beam is out of room, preserving the tie stream. */
+    int least[WINDOW+1];
+    if(tail>1&&!reuse){
+        assert(n<=WINDOW);
+        least[n-1]=1;
+        for(int i=n-2;i>=0;i--)
+            least[i]=least[i+1]+1+(i<n-2&&src[i].a!=src[i+1].a);
+    }
     for(int step=1;step<2*cap&&count;step++){
+        if(tail>1&&!reuse){
+            int i=0;
+            while(i<count&&beam[i].c+least[beam[i].k]>cap)i++;
+            if(i==count)break;
+        }
         int cnt=0;
         for(int i=0;i<count;i++){
             Walk *s=beam+i;
@@ -992,10 +1337,10 @@ static void weave(Choice *best,int cap,int width,unsigned seed,int tail){
                 if(c>=len)len=c+1;
                 if(j<32&&d>=len)len=d+1;
                 if(cmd=='i'&&cc>len)len=cc;
-                int extra=(s->raw[c]?0:prices[code(c,cmd)])+(s->raw[d]||j>=32?0:prices[v]);
+                int extra=!priceFile?0:(s->raw[c]?0:prices[code(c,cmd)])+(s->raw[d]||j>=32?0:prices[v]);
                 if(priceFile&&!distinctCost&&best->len&&(uint64_t)(s->cost+extra)>=best->score)continue;
                 int room=0;
-                for(int l=0;l<5&&cc+l<cap&&!s->raw[cc+l];l++)room++;
+                if(tail<=1)for(int l=0;l<5&&cc+l<cap&&!s->raw[cc+l];l++)room++;
                 /* Prefer progress, then free cells and short runs of
                    unassigned code. The key only ranks partial paths. */
                 int ready=o==n-1||(mu?x:x%256)==src[o].a;
@@ -1036,17 +1381,19 @@ static void weave(Choice *best,int cap,int width,unsigned seed,int tail){
                 if(priceFile)key+=(s->cost+extra)*(total>1880?4:37);
                 unsigned h=(x*323u+cc*323237u+dd*1701u+o*15u+(tight?(i%7)*23567u:0)+
                     (tail&&d+3>=cap?(s->raw[cap-1]*95u+s->raw[cap-2])*3u:0))%65536;
-                int e=hash[h]-1;
-                if(e<0){e=cnt++;hash[h]=e+1;}
-                else if(edges[e].key<=key)continue;
-                edges[e]=(Edge){key,i,cmd,v,x,e};
+                /* At most one entry per 16-bit bucket. A step stamp
+                   avoids clearing every unused bucket each time. */
+                int e=hash[h]&65535;
+                if((hash[h]>>16)!=step){e=cnt++;hash[h]=(step<<16)|e;}
+                else if(rank[e].key<=key)continue;
+                rank[e]=(Rank){e,key};
+                edges[e]=(Edge){x,i,v,cmd};
             }
         }
-        memset(hash,0,65536*sizeof *hash);
-        selectEdges(edges,cnt,width);
+        Rank *order=rankMoves(rank,rank+cnt,cnt);
         count=cnt<width?cnt:width;
         for(int i=0;i<count;i++){
-            Edge e=edges[i];Walk *s=out+i;*s=beam[e.from];
+            Edge e=edges[order[i].id];Walk *s=out+i;*s=beam[e.from];
             int c=s->c,d=s->d,v=e.b,cmd=e.ins;
             if(!s->raw[c])assignG(s,c,code(c,cmd));
             if(!s->raw[d]&&cmd!='o'&&cmd!='<'&&cmd!='/')assignG(s,d,v);
@@ -1061,7 +1408,7 @@ static void weave(Choice *best,int cap,int width,unsigned seed,int tail){
         Walk *temp=out;out=beam;beam=temp;
         if(best->len&&!golf&&step+2>=best->steps)break;
     }
-    free(hash);free(edges);free(storage);
+    free(hash);free(rank);free(edges);free(storage);
 }
 /* Pre-rotate selected operands, rewind D, then use them again.
    The final rotation gives a known A regardless of earlier choices.
@@ -1117,11 +1464,18 @@ static void seeded(Choice *best,int history){
     int mixed=src[0].op==READ;
     int input=readHi==readLo?readLo:MEM;
     int limit=emptyInput?(golf?32:28):24;
+    assert(n<=32);
+    /* Each change between literal writes also needs an operation.
+       Drop only whole layers: an individual losing state can still
+       displace a competing history in the same slot. */
+    int least[32]={0};
+    for(int i=n-2;i>=0;i--)
+        least[i]=least[i+1]+1+(i<n-2&&src[i].op==OUT&&src[i+1].op==OUT&&src[i].a!=src[i+1].a);
     for(int len=n+2;len<=limit&&(!best->len||distinctCost||(unsigned)len<best->score);len++){
         for(int seed=0;seed<64;seed++){
             int u=spell[len-2][seed/8],v=spell[len-1][seed%8],f[6];
             int stop=len-1-(v==code(len-1,'v')?0:u==code(len-2,'v')?1:2);
-            if(stop<n||(!golf&&!emptyInput&&best->len&&stop+1>best->steps))continue;
+            if(stop<n||stop<least[0]||(!golf&&!emptyInput&&best->len&&stop+1>best->steps))continue;
             int x=v,y=u,count=0;
             for(int i=0;i<12;i++){
                 int z=mixByte(x,y);y=x;x=z;f[i%6]=z;
@@ -1133,7 +1487,7 @@ static void seeded(Choice *best,int history){
                     State *r=s+count++;r->prev=0;r->a=r->k=0;r->d=code(c-1,'j')+1;
                     for(int i=0;i<c;i++)r->b[i]=code(i,i==c-1?'j':'o');
                 }
-                int next=0;epoch++;
+                int next=0,furthest=0;epoch++;
                 for(int i=0;i<count;i++){
                     int d=s[i].d,a=s[i].a,k=s[i].k;
                     if(n-1-k>stop-c)continue;
@@ -1174,6 +1528,7 @@ static void seeded(Choice *best,int history){
                             if(next==W-1)continue;
                             slot[h]=next++;stamp[h]=epoch;
                         }
+                        if(g>furthest)furthest=g;
                         State *r=t+slot[h];r->a=z;r->d=e;r->k=g;
                         r->prev=s[i].prev;
                         if(emptyInput&&c!=d&&(j==1||j==2)){
@@ -1192,6 +1547,7 @@ static void seeded(Choice *best,int history){
                         }
                     }
                 }
+                if(least[furthest]>stop-c-1)break;
                 count=next;
             }
         }
@@ -1200,25 +1556,148 @@ static void seeded(Choice *best,int history){
 }
 static void initSpelling(void){
     for(int i=0;i<94;i++)for(int j=0;j<8;j++)spell[i][j]=code(i,"i</*jpov"[j]);
-    initLow();
-}
-/* A wider prefix search changes the starting accumulator and the
-   reusable glyphs. Compare the resulting tails with the short search. */
-static void joinText(Choice *best){
-    padRuns=JOIN;prefixWalk.c=0;
-    weave(best,96,1024,1,0);
-    if(prefixWalk.c){
-        overlap(best,prefixWalk.c,GAP,1,0,n<=1025?1024:128);
-        /* Try both freedom-first and length-first rankings. */
-        padRuns=5600;
-        overlap(best,prefixWalk.c,GAP,1,0,n<=1025?768:128);
-        if(n<=1025){
-            padRuns=1120;
-            overlap(best,prefixWalk.c,GAP,1,0,768);
-        }
+    if(!mixHigh[0])for(int a=0;a<243;a++){
+        for(int v=0;v<243;v++)operandMix[v][a]=low[a][v];
+        mixHigh[a]=243*low[a][0];
+        for(int p=0;p<94;p++)for(int j=0;j<8;j++)
+            mixes[p][a][j]=low[a][spell[p][j]];
     }
 }
 #include "reservoir.h"
+
+/* Literal sweeps reset their own random stream. In byte mode a
+   tighter bound can discard only strictly larger images. Run from
+   a common bound, then compare the results in the original order. */
+typedef struct {int base,lag,seed,skip,width,pad;} Sweep;
+/* The large Unshackled searches use the same layouts but produce
+   variable-length images. Give each trial its own resizable buffer. */
+typedef struct {int pack,front,fine,link;} StreamPlan;
+static void sweepOne(Choice *best,Sweep p,const StreamPlan *mode){
+    padRuns=p.pad;
+    if(mode){
+        packing=mode->pack;frontier=mode->front;prospect=frontier?6:0;
+        refine=mode->fine;linked=mode->link;
+    }
+    if(!p.lag)weave(best,p.base,p.width,p.seed,p.skip);
+    else overlap(best,p.base,p.lag,p.seed,p.skip,p.width);
+}
+/* A second prefix search can run before the first set of tails
+   completes. Keep its predecessor for the first join. */
+typedef struct {Walk prefix;int required;} Stage;
+static int runSweeps(Choice *best,const Sweep *plan,int count,const StreamPlan *pack,int bank,const Stage *early){
+#ifdef _OPENMP
+    if((golf||bank)&&!priceFile&&count>1&&(n<=9000||pack)&&workers()>1){
+        int jobs=(golf?count:1)+bank;
+        int threads=workers()<jobs?workers():jobs;
+        Choice result[8];
+        unsigned char *data[8];
+        Ins *program=src;int length=n;
+        assert(count+bank<=8&&!feed&&!packing);
+        #pragma omp parallel num_threads(threads) copyin(prefixWalk,allowEOF,discard,linked,encrypted,refine,frontier,prospect,packing,locked,aligning,ceiling)
+        {
+            Ins *orig=src;int old=n,cap=imageCapacity;
+            unsigned char *save=image;
+            Step *queue=bfs;
+            if(plan->lag&&omp_get_thread_num())bfs=allocate(MEM*12,sizeof *bfs);
+            src=program;n=length;
+            #pragma omp for schedule(dynamic)
+            for(int job=0;job<jobs;job++){
+                int i=job-bank;
+                if(early&&i>=0)i=(i+early->required-1)%count;
+                if(i<0)i=count;
+                else if(pack&&n>9000)i=count-1-i;
+                imageCapacity=plan->lag?MEM:WINDOW;
+                image=allocate(imageCapacity,1);result[i]=*best;
+                if(i==count){
+                    /* A bank consumes one column per instruction.
+                       Keep only the bound which cannot increase. */
+                    if(!best->len)result[i]=(Choice){MEM,MEM,MEM};
+                    else if(golf)result[i].steps=MEM;
+                    else result[i].len=MEM;
+                    reuseBank(result+i,mu?2:1);
+                }else if(early&&i==1&&early->prefix.c){
+                    Walk save=prefixWalk;
+                    prefixWalk=early->prefix;
+                    sweepOne(result+i,plan[i],pack+i);
+                    prefixWalk=save;
+                }else if(!golf){
+                    for(int j=0;j<count;j++)sweepOne(result,plan[j],pack+j);
+                }else sweepOne(result+i,plan[i],pack?pack+i:NULL);
+                data[i]=image;
+            }
+            if(bfs!=queue)free(bfs);
+            bfs=queue;src=orig;n=old;image=save;imageCapacity=cap;
+        }
+        int valid=1;
+        for(int i=0;i<(golf?count:1);i++){
+            if(early&&i==early->required&&!best->len)valid=0;
+            if(valid&&result[i].len&&(plan[i].lag||best->len>plan[i].base))
+                offer(best,data[i],result[i].len,result[i].steps);
+            free(data[i]);
+        }
+        if(bank){
+            Choice b=result[count];
+            if(b.len<MEM&&b.len<best->len&&b.steps<=best->steps)offer(best,data[count],b.len,b.steps);
+            free(data[count]);
+        }
+        padRuns=plan[count-1].pad;return bank;
+    }
+#else
+    (void)bank;(void)early;
+#endif
+    for(int i=0;i<count;i++)if(plan[i].lag||best->score>(unsigned)plan[i].base)
+        sweepOne(best,plan[i],pack?pack+i:NULL);
+    return 0;
+}
+static void sweeps(Choice *best,const Sweep *plan,int count){runSweeps(best,plan,count,NULL,0,NULL);}
+/* A zero-lag sweep tries a fixed tail. Retain the first pair
+   that fits, as in the serial search. */
+static void tails(Choice *best,int cap,int width,int seed,int flags){
+    for(int i=0;i<64&&best->score>(unsigned)cap;i+=8){
+        Sweep plan[8];
+        for(int j=0;j<8;j++)plan[j]=(Sweep){cap,0,seed,(i+j+2)|flags,width,0};
+        sweeps(best,plan,8);
+    }
+}
+/* A wider prefix search changes the starting accumulator and the
+   reusable glyphs. Compare the resulting tails with the short search. */
+static int joinedSweeps(Choice *best,Sweep *plan){
+    padRuns=JOIN;prefixWalk.c=0;
+    weave(best,96,1024,1,0);
+    int c=prefixWalk.c;
+    if(!c)return 0;
+    plan[0]=(Sweep){c,GAP,1,0,n<=1025?1024:128,JOIN};
+    plan[1]=(Sweep){c,GAP,1,0,n<=1025?768:128,5600};
+    if(n>1025)return 2;
+    plan[2]=(Sweep){c,GAP,1,0,768,1120};
+    return 3;
+}
+static void joinText(Choice *best){
+    Sweep plan[3];
+    int count=joinedSweeps(best,plan);
+    if(count)sweeps(best,plan,count);
+}
+static int refineText(Choice *best,int finish){
+    Sweep plan[5]={{47,11,1,6,golf?576:256,4},{47,11,1,6,golf?400:176,4}};
+    const StreamPlan pack[5]={{10,1,1,0},{10,1,1,1}};
+    allowEOF=emptyInput;
+    /* A 96-cell weave stops before step 192. With more writes it
+       can only choose a prefix. Price its tails alongside the two
+       refinement passes, keeping the original comparison order. */
+    int together=finish&&n>192&&best->len;
+    int bank=0;
+    if(finish&&!best->len){
+        sweepOne(best,plan[0],pack);
+        if(best->len)sweepOne(best,plan[1],pack+1);
+    }else{
+        int extra=together?joinedSweeps(best,plan+2):0;
+        bank=runSweeps(best,plan,2+extra,pack,
+                       (mu||!golf)&&(!finish||together)&&best->len>0&&best->len<=MEM,NULL);
+    }
+    linked=refine=padRuns=packing=prospect=frontier=0;
+    if(finish&&!together&&best->len)joinText(best);
+    return bank;
+}
 static void layoutText(int *len,int *steps){
     padRuns=allowEOF=0;
     Choice best={*len,*steps,imageCost(image,*len)};
@@ -1235,43 +1714,74 @@ static void layoutText(int *len,int *steps){
                 if(trial.len<MEM){*len=trial.len;*steps=trial.steps;return;}
             }
         }
-        allowEOF=emptyInput;padRuns=4;packing=8;prospect=6;frontier=1;
-        overlap(&best,47,11,1,6,192);
+        allowEOF=emptyInput;
+        StreamPlan pack[7]={{8,1,0,0},{8,1,0,0},{8,1,0,0}};
+        Sweep plan[7]={{47,11,1,6,192,4}};
+        int count=1;
+        if(n<=1025){sweepOne(&best,plan[0],pack);count=0;}
         padRuns=JOIN;prefixWalk.c=0;
         weave(&best,96,768,1,0);
-        if(prefixWalk.c){
-            overlap(&best,prefixWalk.c,GAP,1,0,n<1026?384:192);
+        if(prefixWalk.c)plan[count++]=(Sweep){prefixWalk.c,GAP,1,0,n<1026?384:192,JOIN};
+        if(n>1025)plan[count++]=(Sweep){58,16,1,0,144,4};
+        packing=0;
+        int bank;
+#ifdef _OPENMP
+        if(n>1025&&workers()>2){
+            /* Neither prefix can finish this many writes. Run all
+               tails together. The second refinement and later jobs
+               still require an image from the preceding attempts. */
+            Stage early={prefixWalk,count+1};
+            pack[count]=(StreamPlan){10,1,1,0};
+            plan[count++]=(Sweep){47,11,1,6,576,4};
+            pack[count]=(StreamPlan){10,1,1,1};
+            plan[count++]=(Sweep){47,11,1,6,400,4};
+            int extra=joinedSweeps(&best,plan+count);count+=extra;
+            bank=runSweeps(&best,plan,count,pack,mu&&best.len<=MEM,&early);
+        }else
+#endif
+        {
+            if(count)runSweeps(&best,plan,count,pack,0,NULL);
+            if(n<=1025&&!best.len)sweepOne(&best,(Sweep){58,16,1,0,144,4},pack);
+            allowEOF=padRuns=packing=prospect=frontier=0;
+            bank=refineText(&best,1);
         }
-        padRuns=4;
-        if(!best.len||n>1025)overlap(&best,58,16,1,0,144);
-        allowEOF=padRuns=packing=prospect=frontier=0;
-        allowEOF=emptyInput;padRuns=4;packing=10;prospect=6;frontier=refine=1;
-        overlap(&best,47,11,1,6,576);
-        if(best.len){linked=1;overlap(&best,47,11,1,6,400);linked=0;}
-        refine=padRuns=packing=prospect=frontier=0;
-        if(best.len)joinText(&best);
         allowEOF=padRuns=0;
-        if(best.len){reuseBank(&best,mu?2:1);*len=best.len;*steps=best.steps;return;}
+        if(best.len){if(!bank)reuseBank(&best,mu?2:1);*len=best.len;*steps=best.steps;return;}
     }
     if(mu&&n>9000&&!priceFile){
         allowEOF=emptyInput;padRuns=4;
         if(golf){
-            packing=8;prospect=6;frontier=1;
+            const Sweep plan[]={{47,11,1,6,96,4},{47,11,1,6,24,4},{58,16,2,0,40,4},
+                                {99,98,1,0,64,4},{47,11,1,6,224,4},{47,11,1,6,180,4}};
+            const StreamPlan pack[]={{8,1,0,0},{6,0,0,0},{6,0,0,0},{8,0,0,0},{10,1,1,0},{10,1,1,1}};
+            /* A write per byte and an instruction per change bound
+               every remaining literal. Once even that bound exceeds
+               a page, pricing the counter early cannot change its
+               eligibility. Keep the usual fallback if no trial fits. */
+            int least=plan[0].base+n,first=0;
+            if(n>MEM/2&&literalStream()&&!has[JMP]){
+                unsigned char digits[20000];
+                for(int i=1;i<n-1;i++)least+=src[i-1].a!=src[i].a;
+                if(least>MEM&&decimalTape(digits,19999)){
+                    first=4;
+                    runSweeps(&best,plan,first,pack,0,NULL);
+                    linked=refine=frontier=prospect=packing=0;
+                    if(best.len)pricedNumbers=priceNumbers(best.len);
+                }
+            }
+            if(!pricedNumbers||pricedNumbers>=least)
+                runSweeps(&best,plan+first,6-first,pack+first,0,NULL);
+        }else{
+            packing=6;
+            overlap(&best,47,11,1,6,24);
+            if(!best.len)overlap(&best,58,16,2,0,40);
+            if(!best.len){packing=8;overlap(&best,99,98,1,0,64);}
+            refine=frontier=1;prospect=6;packing=10;
             overlap(&best,47,11,1,6,96);
-            prospect=frontier=0;
+            linked=1;overlap(&best,47,11,1,6,176);
+            overlap(&best,47,11,1,6,180);
         }
-        packing=6;
-        overlap(&best,47,11,1,6,24);
-        if(golf||!best.len)overlap(&best,58,16,2,0,40);
-        if(golf||!best.len){
-            packing=8;overlap(&best,99,98,1,0,64);
-        }
-        refine=frontier=1;prospect=6;packing=10;
-        overlap(&best,47,11,1,6,golf?224:96);
-        linked=1;
-        if(!golf)overlap(&best,47,11,1,6,176);
-        overlap(&best,47,11,1,6,180);linked=0;
-        refine=frontier=prospect=padRuns=packing=allowEOF=0;
+        linked=refine=frontier=prospect=padRuns=packing=allowEOF=0;
         *len=best.len;*steps=best.steps;return;
     }
     if(n==2)tailText(&best,0);
@@ -1282,15 +1792,9 @@ static void layoutText(int *len,int *steps){
     }
     int width=n>1025?8:BEAM;
     if(n>=25){
-        overlap(&best,58,16,1,0,width);
-        overlap(&best,99,98,2,0,width);
-    }
-    if(n>=25&&n<=1025){
-        overlap(&best,59,17,1,0,width);
-        if(n<=130){
-            overlap(&best,97,94,1,2,width);
-            overlap(&best,96,92,1,3,width);
-        }
+        Sweep plan[]={{58,16,1,0,width,0},{99,98,2,0,width,0},{59,17,1,0,width,0},
+                      {97,94,1,2,width,0},{96,92,1,3,width,0}};
+        sweeps(&best,plan,n>1025?2:n>130?3:5);
     }
     if(n>=4&&n<=130&&(!best.len||best.len>41)){
         int cap=5*n+9;
@@ -1329,9 +1833,8 @@ static void layoutText(int *len,int *steps){
             }
         }
         else if(n>=25){
-            overlap(&best,59,17,3,0,BEAM);
-            overlap(&best,82,64,8,17,48);
-            if(golf)overlap(&best,97,94,1,2,64);
+            Sweep plan[]={{59,17,3,0,BEAM,0},{82,64,8,17,48,0},{97,94,1,2,64,0}};
+            sweeps(&best,plan,golf?3:2);
         }
         if(n>=4&&n<=24&&(!best.len||best.len>41)){
             weave(&best,60,1024,3,0);
@@ -1345,12 +1848,20 @@ static void layoutText(int *len,int *steps){
            straight-line search, including data-pointer rewinds. */
         if(golf&&n>=6&&n<=18&&best.len>42&&best.len<90&&!priceFile){
             int cap=best.len,shorter=cap-3<5*n-1?cap-3:5*n-1;
-            for(int i=0;i<64;i++){
-                if(best.len>=cap)weave(&best,cap-1,256,1,i+2);
-                if(best.len>=cap-1)weave(&best,cap-2,64,3,i+2);
-                if(shorter>42&&best.len>shorter)weave(&best,shorter,768,2,(i+2)|DELAY);
-                /* Leave one bank slot per output after the first. */
-                if(best.len>39+n)weave(&best,39+n,64,2,(i+2)|SHIFT_BANK);
+            /* Compare each pair's four trials in their original
+               order. A successful shorter image rules out later
+               trials at the same or greater length. */
+            for(int i=0;i<64;i+=2){
+                int count=0;
+                Sweep plan[8];
+                for(int j=i+2;j<i+4;j++){
+                    if(best.len>=cap)plan[count++]=(Sweep){cap-1,0,1,j,256,0};
+                    if(best.len>=cap-1)plan[count++]=(Sweep){cap-2,0,3,j,64,0};
+                    if(shorter>42&&best.len>shorter)plan[count++]=(Sweep){shorter,0,2,j|DELAY,768,0};
+                    if(best.len>39+n)plan[count++]=(Sweep){39+n,0,2,j|SHIFT_BANK,64,0};
+                }
+                if(!count)break;
+                sweeps(&best,plan,count);
             }
         }
         if(golf&&n>=10&&n<=24){
@@ -1358,16 +1869,14 @@ static void layoutText(int *len,int *steps){
                leave more space for avoiding expensive glyphs. */
             for(int j=0;j<2;j++){
                 int cap=priceFile?5*n+1+j:j?38+n:41+n/2;
-                for(int i=0;i<64&&best.score>(unsigned)cap;i++)
-                    weave(&best,cap,priceFile||j?768:512,2,(i+2)|SHIFT_BANK|TIGHT);
+                tails(&best,cap,priceFile||j?768:512,2,SHIFT_BANK|TIGHT);
             }
             /* Five cells per output, with the EOF and redirect
                sharing bank cells or counted separately. */
             if(!priceFile)for(int j=0;j<3;j++){
                 int cap=5*(n-1)+(j?j:-1);
                 if(!j&&best.len<=6*(n-1))continue;
-                for(int i=0;i<64&&best.len>cap;i++)
-                    weave(&best,cap,j?640:768,j?3:4,(i+2)|SHIFT_BANK|TIGHT|DELAY);
+                tails(&best,cap,j?640:768,j?3:4,SHIFT_BANK|TIGHT|DELAY);
             }
         }
         allowEOF=0;
@@ -1389,28 +1898,20 @@ static void layoutText(int *len,int *steps){
     if(golf&&!emptyInput&&!priceFile){
         int cap=5*(n-1)+2;
         if(n>=10&&n<=24){
-            for(int i=0;i<64&&best.len>cap;i++)
-                weave(&best,cap,512,2,(i+2)|SHIFT_BANK|TIGHT);
-            cap-=3;
-            for(int i=0;i<64&&best.len>cap;i++)
-                weave(&best,cap,768,2,(i+2)|DELAY|TIGHT);
+            tails(&best,cap,512,2,SHIFT_BANK|TIGHT);
+            tails(&best,cap-3,768,2,DELAY|TIGHT);
         }
         if(n>=25){
             padRuns=1;overlap(&best,59,18,1,1,n>4096?32:96);padRuns=0;
         }
     }
     if(golf&&!priceFile&&n>=25){
-        allowEOF=emptyInput;padRuns=1;
-        overlap(&best,58,16,1,0,n>4096?64:192);
-        if(n<=4096){
-            overlap(&best,59,18,1,1,2*BEAM);
-            overlap(&best,58,16,1,0,2*BEAM);
-            padRuns=2;overlap(&best,61,21,1,2,2*BEAM);
-        }
+        allowEOF=emptyInput;
         int w=n>4096?64:192;
-        padRuns=3;overlap(&best,58,16,1,0,w);
-        padRuns=4;overlap(&best,58,16,1,0,w);
-        overlap(&best,47,11,1,6,w);
+        Sweep plan[]={{58,16,1,0,w,1},{59,18,1,1,2*BEAM,1},{58,16,1,0,2*BEAM,1},
+                      {61,21,1,2,2*BEAM,2},{58,16,1,0,w,3},{58,16,1,0,w,4},{47,11,1,6,w,4}};
+        if(n>4096){plan[3]=plan[0];sweeps(&best,plan+3,4);}
+        else sweeps(&best,plan,7);
         packing=6;overlap(&best,47,11,1,6,36);packing=0;
         if(n>=40&&(!best.len||best.len>n+GAP))joinText(&best);
         allowEOF=padRuns=0;
@@ -1426,8 +1927,7 @@ static void layoutText(int *len,int *steps){
         allowEOF=emptyInput;
         int cap=best.len-1;
         if(cap>41+2*n)cap=41+2*n;
-        for(int i=0;i<64&&cap<best.len;i++)
-            weave(&best,cap,2048,4,(i+2)|REUSE|TIGHT);
+        tails(&best,cap,2048,4,REUSE|TIGHT);
         allowEOF=0;
     }
     /* The short banks can run out of trits for a Unicode scalar.
@@ -1437,13 +1937,12 @@ static void layoutText(int *len,int *steps){
         overlap(&best,99,98,1,0,64);
         allowEOF=frontier=packing=prospect=padRuns=0;
     }
+    int bank=0;
     if(!priceFile&&n>48&&n<=9000){
-        allowEOF=emptyInput;padRuns=4;packing=10;prospect=6;frontier=refine=1;
-        overlap(&best,47,11,1,6,golf?576:256);
-        linked=1;overlap(&best,47,11,1,6,golf?400:176);linked=0;
-        refine=allowEOF=padRuns=packing=prospect=frontier=0;
+        bank=refineText(&best,0);
+        allowEOF=0;
     }
-    reuseBank(&best,mu?2:1);
+    if(!bank)reuseBank(&best,mu?2:1);
     *len=best.len;*steps=best.steps;
 }
 
@@ -1587,7 +2086,6 @@ static int shortRing(int m,int want){
         {67,65,46,96},{67,64,46,80},{67,64,64,62}
     };
     for(int i=0;i<31;i++)image[i]=code(i,"j*opojopoppopjojooopoooojoooooo"[i]);
-    initLow();
     for(int i=0;i<(int)(sizeof set/sizeof *set);i++){
         const unsigned char *r=set[i];
         int x=mixByte(mixByte(H+17,r[0]),r[1]),y=mixByte(mixByte(x,r[2]),r[3]);
@@ -1637,7 +2135,6 @@ static void branchRing(void){
 static int lookupByte(int m,int *want){
     int start=m?14:5,end=m?46:43;
     if(readHi-readLo>3)return 0;
-    if(m)initLow();
     for(int key=0;key<(m?64:8);key++){
         int u=glyphAt(m,46,key%8),v=glyphAt(m,47,key/8);
         int base[4],lo=end,hi=0;
@@ -1868,7 +2365,6 @@ static int pairTable(int m){
     for(int i=0;i<4;i++){
         goal=goal*65536+want[i];row[0].v=row[0].v*65536+40+i%2;
     }
-    initLow();
     for(int d=38;d<56;d++){
         int count=used;
         for(int k=0;k<count;k++)if(row[k].v==goal){
@@ -2016,7 +2512,7 @@ static int pickText(int m){
     /* Both masks may vary. A vacant run of selector slots can hold
        the second string at 40 instead of 98 or 104. The third route
        can redirect D through 78 and 56 to a separate operand bank. */
-    unsigned char best[140];int bytes=0;initLow();
+    unsigned char best[140];int bytes=0;
     for(int far=0;far<num-1;far++)
     for(int sm=0;sm<8;sm++)
     for(int mask=0;mask<(far?48:56);mask++)
@@ -2102,6 +2598,7 @@ static int interpolate(int m){
     for(int i=1;i<n-1;i++)if(src[i].op!=OUT&&(src[i].op!=WRITE||src[i].a!=src[0].a))return 0;
     if(m)initSpelling();
     Edge *edges=allocate(18*W,sizeof *edges);
+    Rank *rank=allocate(36*W,sizeof *rank);
     int *hash=allocate(65536,sizeof *hash);
     Path *buf=allocate(2*W,sizeof *buf);
     int len=0,save=m?72:36,reset=m?71:34;
@@ -2148,14 +2645,14 @@ static int interpolate(int m){
                     int cost=-o*7100-3500*(o==n-1||z==(src[o].op==WRITE?MEM:src[o].a))+(int)(tieBreak()%3400);
                     int e=hash[h]-1;
                     if(e<0){e=size++;hash[h]=e+1;}
-                    else if(cost>=edges[e].key)continue;
-                    edges[e]=(Edge){cost,i,op,v,z,e};
+                    else if(cost>=rank[e].key)continue;
+                    rank[e]=(Rank){e,cost};edges[e]=(Edge){z,i,v,op};
                 }
             }
-            selectEdges(edges,size,W);
+            Rank *order=rankMoves(rank,rank+size,size);
             count=size<W?size:W;
             for(int i=0;i<count;i++){
-                Edge e=edges[i];t[i]=s[e.from];t[i].raw[c]=streamOp(m,c,e.ins);
+                Edge e=edges[order[i].id];t[i]=s[e.from];t[i].raw[c]=streamOp(m,c,e.ins);
                 t[i].a=e.value;t[i].k+=e.ins=='<';
                 if(d!=save&&(e.ins=='p'||e.ins=='*')){
                     if(!t[i].raw[d])t[i].raw[d]=e.b;
@@ -2167,7 +2664,7 @@ static int interpolate(int m){
             Path *r=s;s=t;t=r;
         }
     }
-    free(buf);free(hash);free(edges);
+    free(buf);free(hash);free(rank);free(edges);
     if(len){if(m)mbSize=len;else disSize=len;}
     return len!=0;
 }

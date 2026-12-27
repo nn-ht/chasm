@@ -4,8 +4,8 @@ static int carry(int n){int k=0;while(n%3==2)n/=3,k++;return k;}
    D to 43. The third cell in each pair both restores D and encodes the
    carry for advancing the allocation pointer. */
 static const char glyph[]="*^>|{}_!";
-static int sub(int a,int b){
-    int s=0;for(int p=1;p<MEM;p*=3,a/=3,b/=3)s+=p*((a%3+3-b%3)%3);return s;
+static int sub(unsigned a,unsigned b){
+    return subD[a%243][b%243]+243*subD[a/243%243][b/243%243];
 }
 static int plus(int a,int b){return sub(a,sub(0,b));}
 enum {SHORT=68, ROW=300, BRANCHES=2*ROW-1, NO=1300-2*ROW};
@@ -100,10 +100,8 @@ static void immediate(int r,int x){
    The 2+2+4 glyphs span every ten-trit word in three passes. */
 static const int span[]={2,2,4},turns[]={2,2,0};
 static uint32_t path[MEM],tmp[MEM];
-static unsigned char subD[243][243];
 static void words(void){
     if(path[0])return;
-    for(int i=0;i<243;i++)for(int j=0;j<243;j++)subD[i][j]=sub(i,j);
     path[0]=1;
     for(int j=0;j<3;j++){
         int digits=3*span[j],count=1<<digits,group[4096],unique[4096],used=0;

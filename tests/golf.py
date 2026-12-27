@@ -1,6 +1,7 @@
 """Check both objectives, the literal boundary and the ordinary linker fallback."""
 from pathlib import Path
 import json
+import os
 import random
 import subprocess as sp
 from tempfile import TemporaryDirectory
@@ -12,9 +13,21 @@ from stress import evaluate
 def check(tmp):
     source, prefix, weights = tmp/'q.chasm', tmp/'out', tmp/'weights'
     cc = [ROOT/'chasm', '-o', prefix]
-    # The same timing constraints must synthesize different programs.
-    # A stale schedule cannot dictate a byte absent from the source.
     cmd = [*cc, '-golf=' + str(weights), '-t', 'mb', source]
+    loop = 'again:\n    out "' + 'ABCDEFGH'*4 + '"\n    bump f again\n'
+    source.write_text(loop + '    halt\n')
+    weights.write_text('counts\n' + '120 '*94 + '\n')
+    sp.run(cmd, check=True, capture_output=True)
+    b = prefix.with_suffix('.mb').read_bytes()
+    assert len(b) == 11280 and all(b.count(x) == 120 for x in range(33,127))
+    run(prefix, 'mb', b'', b'ABCDEFGH'*8)
+    weights.write_text('counts\n' + '1 '*94 + '\n')
+    assert sp.run(cmd, capture_output=True).returncode
+    source.write_text(loop + '    out "' + '0123456789'*7 + '"\n    halt\n')
+    sp.run([*cc, '-golf', '-t', 'mb', source], check=True, capture_output=True)
+    assert prefix.with_suffix('.mb').stat().st_size < 9000
+    run(prefix, 'mb', b'', b'ABCDEFGH'*8 + b'0123456789'*7)
+    # The same timing constraints must synthesize different programs.
     weights.write_text('schedule 3\n2 1end\n')
     source.write_text('out 0\nhalt\n')
     sp.run(cmd, check=True, capture_output=True)
@@ -195,6 +208,29 @@ halt
     run(prefix, 'mb', b'abcdefghijklmnopqrst', b'\xae#')
     run(prefix, 'mb', b'x'*20, b'\xaf#')
     assert prefix.with_suffix('.mb').stat().st_size <= 522
+    # The first literal runs once, returns to a counter, then halts.
+    source.write_text('.input 1 97 98\nread c\nbeq c 98 other\nout "xxxxxxxx"\n'
+                      'loop: out "abcd"\n' +
+                      ''.join(f'bump f{k} loop\n' for k in range(10)) +
+                      'halt\nother: out "' + 'word'*12 + '"\nhalt\n')
+    sp.run([*cc, '-golf', '-t', 'mb', source], check=True, capture_output=True)
+    run(prefix, 'mb', b'a', b'x'*8 + b'abcd'*1024)
+    run(prefix, 'mb', b'b', b'word'*12)
+
+    # Prefer the short input filter to a threaded switch with 15 flags.
+    # A second visit to a letter toggles its flag back without printing.
+    keys = b'abcdefghijklmno'
+    stream = keys + b'!' + keys[::-1] + b'!a'
+    source.write_text('.input 1 "' + stream.decode() + '"\n' +
+                      f'.input {len(stream)+1} eof\nagain: read c\nbeq c eof done\n' +
+                      ''.join(f'beq c {k} test{k}\n' for k in keys) +
+                      'out "!"\njmp again\n' +
+                      ''.join(f'test{k}: bump f{k} send{k}\njmp again\n'
+                              f'send{k}: out {k}\njmp again\n' for k in keys) +
+                      'done: halt\n')
+    sp.run([*cc, '-golf', '-t', 'mb', source], check=True, capture_output=True)
+    run(prefix, 'mb', stream, keys + b'!!a')
+    assert prefix.with_suffix('.mb').stat().st_size <= 50
     for rows in ['.input 0 1', '.input 1 1 2\n.input 2 3',
                  '.input 2 1\n.input 1 eof', '.input 1 2\n.input 1 3',
                  '.input 1 2\nread x 1 3']:
@@ -403,6 +439,17 @@ halt
         (fast,normal),(slow,small) = results
         assert fast <= slow and small <= normal, (t,results)
         assert fast <= bounds[0] and small <= bounds[1], (t,results)
+    # Changing the worker count must preserve the order of tied layouts.
+    data = b'abc123\x00\xff' * 5
+    source.write_text('read c eof eof\n' + ''.join(f'out {x}\n' for x in data) + 'halt\n')
+    images = []
+    for workers in ('1', '4'):
+        sp.run([*cc, '-golf', '-t', 'all', source], capture_output=True, check=True,
+               env=dict(os.environ, OMP_NUM_THREADS=workers))
+        images.append([prefix.with_suffix('.'+t).read_bytes() for t in ('dis','mb','mu')])
+    assert images[0] == images[1]
+    for t in ('dis','mb','mu'):
+        run(prefix,t,b'',data)
     source.write_text('out 40\nhalt\n')
     weights.write_text('sum\n'+' '.join('65535' if i==40 else '1' for i in range(33,127)))
     weighted = [*cc,'-golf='+str(weights),'-t','mb',source]

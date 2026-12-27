@@ -8,9 +8,11 @@ static const char X[94]={
     [4]='i',[5]='<',[23]='/',[39]='*',[40]='j',[62]='p',[68]='o',[81]='v'
 };
 static int code(int i,int o){
-    const char *entry=memchr(X,o,94);
-    assert(entry&&o);
-    return (entry-X+188-33-i%94)%94+33;
+    static const unsigned char residue[128]={
+        ['i']=4,['<']=5,['/']=23,['*']=39,['j']=40,['p']=62,['o']=68,['v']=81
+    };
+    assert((unsigned)o<128&&residue[o]);
+    return (residue[o]+188-33-i%94)%94+33;
 }
 static int valid(int i,int x){return x>=33&&x<=126&&X[(x+i)%94];}
 /* The final streaming decoder moves these gates above the data. */
@@ -272,7 +274,8 @@ static void block(int a,int b){
    A decoder block can occupy columns 70 through 57 of the next
    period. Leave three cells before it and one after it for setup. */
 static int needCmp,needPorts;
-static int fitFlags,flagPlan;
+static int fitFlags,flagPlan,flagTail;
+enum {TAIL_LAG=11};
 static int sparsePage;
 static int transduce,transfer[256],toByte[256],loTable,hiTable,endTable;
 /* Fold a prefix of reads and byte comparisons into a single
@@ -817,6 +820,9 @@ static void io(int output){
    previous accumulator through writes and choose the cheapest chain
    among all words with the requested low bytes. */
 enum {FLAG_LIMIT=990};
+typedef struct {int first,end,offset,stop,back,lag;} Strand;
+static Strand strand[FLAG_LIMIT/8];
+static int strands,runBase,runSize;
 static void repeatedBytes(const Ins *bytes,int lo,int end){
     int cost[2][231],b=0;
     static unsigned char prev[FLAG_LIMIT][231];
@@ -909,7 +915,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
     /* The three extra gates and unpacking code pay for themselves
        only on comparison-heavy tables. */
     paired=fourWay&&records!=LOOPS&&records>=3&&has[BEQ]>64;
-    firstBit=fitFlags==4?0:records==LOOPS?FLAGS:linear?COUNT+18:isHeap&&!sites?FLAGS+cache:COUNT;
+    firstBit=fitFlags==4||(fitFlags&&strands)?0:records==LOOPS?FLAGS:linear?COUNT+18:isHeap&&!sites?FLAGS+cache:COUNT;
     peak=firstReturn=firstBit+nflags;
     if(firstReturn>(extended?EXT:gateCount))full("too many Malbolge flags");
     needCmp=has[BEQ]!=0&&!pickSkip&&transduce<2;
@@ -983,7 +989,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
        rules. The latter path sets REVERSE and consumes '(' using <.
        Both resume after the first input in the assembly program. */
     w(J);
-    if(fitFlags==4)w(BASE-4);
+    if(fitFlags==4||(fitFlags&&strands))w(BASE-4);
     /* A new gate starts active. Omit resets for the six page
        carries and for each nonzero trit of the initial slot index.
        Address 129 puts the first dynamic selector just beyond the
@@ -1061,7 +1067,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
             if(!d)a+=2*p;
             if(d==2)b+=2*p;
         }
-        if(mu){
+        if(transduce>1){
             jump(again);mark(label[0]);port(ASW);
         }
         mark(again);
@@ -1071,7 +1077,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
         io(0);crazy(l);crazy(r);crazy(7);crazy(U);
         if(!mu)power(0);
         jump(access[0]);
-        if(mu){
+        if(transduce>1){
             /* The last arm is the default. Fill backwards so the
                first test wins even for repeated byte values. */
             for(int i=0;i<256;i++)toByte[i]=label[transduce];
@@ -1082,7 +1088,15 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
             }
             /* When every omitted arm stops, only the live intervals
                need their own operands in the loader. */
-            if(src[transduce].op==HALT&&endTable==label[transduce]&&toByte[10]==endTable){
+            if(!mu){
+                sparsePage=page+4;
+                int used[256]={0};
+                for(InputRow *r=inputs;r;r=r->prev)for(int k=0;k<columns;k++){
+                    int x=r->val[k];
+                    if(x!=F)used[(unsigned char)x]=1;
+                }
+                for(int i=0;i<256;i++)if(!used[i])toByte[i]=0;
+            }else if(src[transduce].op==HALT&&endTable==label[transduce]&&toByte[10]==endTable){
                 sparsePage=page+4;
                 for(int i=0;i<256;i++)if(toByte[i]==endTable)toByte[i]=0;
             }
@@ -1107,6 +1121,24 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
     }
     if(pickSkip){
         page=fitFlags==1?0:((ASW+10+242)/243)*243;
+        /* Fit the selector between gates when the following
+           cells are needed for single-use output code. */
+        if(strands&&fitFlags!=1){
+            int lo=243,hi=0;
+            for(int k=0;k<pickN;k++){
+                if(lo>pickOffset[k])lo=pickOffset[k];
+                if(hi<pickOffset[k])hi=pickOffset[k];
+            }
+            for(int q=page-243;q+lo>J+2*94+6;q-=243){
+                int ok=1;
+                for(int i=0;i<peak;i++)if(q+lo-3<=gates[i]+1&&q+hi+4>=gates[i]-1)ok=0;
+                if(ok){page=q;break;}
+            }
+            int base=page+hi+5;
+            if(base<gates[peak-1]+2)base=gates[peak-1]+2;
+            runBase=(base+93)/94*94;
+            if(runBase+runSize>LOW_END)full("literal overflow");
+        }
         if(page+243>=LOW_END)full("selector does not fit");
         for(int i=0;i<has[READ];i++)io(0);
         /* Only the second mask is read back. The temporary j
@@ -1118,7 +1150,19 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
         mark(start);fixedWord(op(F,page)+pickB);jump(again);
         if(!entry[pickSkip])mark(label[pickSkip]);
     }
-    for(int i=mu&&transduce?transduce:pickSkip;transduce!=1&&i<n;i++){
+    /* Flag tests preserve the accumulator. With a common successor,
+       load a fixed point of crazy(0,x) at each leaf, then share the
+       write and restore zero before visiting another leaf. */
+    int part=0,frequent=-1,send=0;
+    if(golf&&fitFlags&&(pickSkip||transduce>1)&&has[OUT]>12){
+        int freq[FLAG_LIMIT]={0};
+        for(int i=pickSkip;i+1<n;i++)if(src[i].op==OUT&&!entry[i+1]&&src[i+1].op==JMP){
+            int k=pc[src[i+1].a];
+            if(++freq[k]>(strands?5:has[OUT]/2))frequent=k;
+        }
+        if(frequent>=0)send=fresh();
+    }
+    for(int i=transduce>1?transduce:pickSkip;transduce!=1&&i<n;i++){
         if(lastOp&&!body&&which[i]>=0){
             int *r=&group[which[i]];
             cut();mark(label[i]);
@@ -1146,6 +1190,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
         }
         cut();
         if(!records&&(entry[i]||(firstOpen&&i==1)))mark(label[i]);
+        if(send&&!strands)for(int j=0;j<pickN;j++)if(pickTarget[j]==i)power(0);
         int lo=ni,same=(records==LOOPS&&i>=lead&&region[i])||records==1||entry[i]||(records&&rowStart==i)?0:owner;
         owner=0;
         Ins t=src[i];int a=t.a,b=t.b;
@@ -1200,8 +1245,29 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
             else if(i<until)branch(IFN,directRow);
             owner=a;break;
         case IN:call(ins);if(!records)branch(IFN,label[pc[a]]);break;
-        case OUT:
-            if(tight&&compactGolf&&loops[i]){
+        case OUT:{
+            int shared=send&&i+1<n&&!entry[i+1]&&src[i+1].op==JMP&&pc[src[i+1].a]==frequent;
+            if(fitFlags&&part<strands&&i==strand[part].first){
+                Strand *p=strand+part++;
+                int start=(fitFlags==1?94:runBase)+p->offset;
+                power(0);w(start+p->lag-2);w(start-1);
+                i=p->end-1;
+                if(p->back)mark(p->back=fresh());
+            }else if(send&&(!strands||shared)){
+                if(strands)power(0);
+                int y=a;
+                while(y<MEM&&op(0,y)!=y)y+=256;
+                if(y<MEM&&shared){
+                    w(P-1);add(DATA,y);w(CJ-1);add(REF,send);i++;
+                }else{
+                    if(y<MEM)fixedWord(y);else outputByte(a);
+                    io(1);power(0);
+                }
+            }else if(flagTail&&i==flagTail){
+                int base=gates[peak-1]+2;
+                power(0);w(base+TAIL_LAG-2);w(base-1);
+                i=n-1;
+            }else if(tight&&compactGolf&&loops[i]){
                 int first=i;
                 while(i+1<n&&src[i+1].op==OUT&&!entry[i+1])i++;
                 repeatedBytes(src,first,i+1);
@@ -1214,6 +1280,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
             }else if(a==40||a==41)call(outs[a==')']);
             else {if(firstOpen||mu)literalA(a);else outputByte(a);io(1);}
             break;
+        }
         case FLIP:flag(firstBit+a-1);break;
         case BUMP:case JBIT:{
             int g=firstBit+a-1,l=local();
@@ -1316,6 +1383,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
         if(i==until)chunk(run);
         else if(i>until&&t.op!=BEQ&&(t.op!=OUT||loops[i]))chunk(lo);
     }
+    if(send){mark(send);w(CJ);w(P);io(1);if(!strands)power(0);jump(label[frequent]);}
     free(lastOp);
     if(folding)factor();
     if(records)controlEnd();
@@ -1694,6 +1762,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
                 if(nb>=52)full("too many input intervals");
                 block(sparsePage+first,sparsePage+i);
             }
+            if(!mu){int eof=sparsePage+728;cell(eof,addr[endTable]-1);block(eof,eof+1);pickEnd=eof+2;}
         }else if(transduce){
             int lo=page+4+loTable,hi=page+4+hiTable;
             for(int i=loTable;i<=hiTable;i++)

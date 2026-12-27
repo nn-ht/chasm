@@ -26,7 +26,7 @@ static int inputAt(int pos,int column){
     while(r->next&&r->next->pos<=pos)r=r->next;
     return r->pos==pos||(r->pos<pos&&r->val[column]==F)?r->val[column]:-1;
 }
-static int simulate(int column,int first,unsigned char *out,int fuel){
+static int traceInput(int column,int first,unsigned char *out,int fuel,unsigned char *visits){
     int v[128],ip=0,k=0,pos=0;
     uint64_t bits=0;
     /* -1 is unknown, -2 is nil. Remaining negative values name
@@ -37,6 +37,7 @@ static int simulate(int column,int first,unsigned char *out,int fuel){
     if(linksStack)return -1;
     memset(v,-1,sizeof v);v['N']=-2;v['Y']=-3;
     while(fuel-->0&&ip<n){
+        if(visits&&visits[ip]<2)visits[ip]++;
         Ins u=src[ip++];int a=u.a,b=u.b,c=u.c;
         switch(u.op){
         case READ:
@@ -109,6 +110,9 @@ static int simulate(int column,int first,unsigned char *out,int fuel){
         }
     }
     return -1;
+}
+static int simulate(int column,int first,unsigned char *out,int fuel){
+    return traceInput(column,first,out,fuel,NULL);
 }
 static int newLabel(void){
     if(nsym+1>=symtab.capacity){

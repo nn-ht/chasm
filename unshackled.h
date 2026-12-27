@@ -214,8 +214,8 @@ static int *muPaths(Paths *t,int start,int weighted){
     #ifdef _OPENMP
     #pragma omp threadprivate(todo,cost,queued)
     #endif
-    initLow();
     memset(t->prev,-1,sizeof t->prev);
+    for(int i=0;i<FAR;i++)cost[i]=INT32_MAX;
     int end=0,step[2][33];
     if(start<0){
         /* An unused bootstrap cell may start with any legal glyph.
@@ -240,13 +240,28 @@ static int *muPaths(Paths *t,int start,int weighted){
             t->prev[x]=x;todo[end++]=x;queued[x]=1;
         }
     }
+    /* The two halves of a word transform independently. Keep each
+       operand row contiguous across all masks in the inner loop. */
+    int high[243][32];unsigned char lo[243][32];
+    for(int j=0;j<nm;j++){
+        int v=muValue[j];
+        for(int i=0;i<243;i++){
+            high[i][j]=(v<MEM?MEM:0)+243*low[v%MEM/243][i];
+            lo[i][j]=low[v%243][i];
+        }
+    }
+    int normal[33];
+    for(int j=0;j<=nm;j++)normal[j]=(weighted?6:1024)+price[j];
     for(int i=0;i!=end;i=(i+1)%(FAR+1)){
         int b=todo[i];queued[b]=0;
+        int *hi=high[b%MEM/243];unsigned char *l=lo[b%243];
+        int *rate=start<0?step[cost[b]!=0]:normal;
+        int base=cost[b];
         for(int j=0;j<=nm;j++){
-            int x=wordOp(j,b);
+            int x=j==nm?wordOp(j,b):hi[j]+l[j];
             if(x<0)continue;
-            int c=cost[b]+(start<0?step[cost[b]!=0][j]:(weighted?6:1024)+price[j]);
-            if(t->prev[x]>=0&&c>=cost[x])continue;
+            int c=base+rate[j];
+            if(c>=cost[x])continue;
             t->prev[x]=b;t->act[x]=j;cost[x]=c;
             if(!queued[x]){
                 queued[x]=1;todo[end]=x;end=(end+1)%(FAR+1);
@@ -538,8 +553,26 @@ static void muLinear(int low){
    the run boundaries. */
 enum { MU_RUN=32 };
 typedef struct {int cost;unsigned seq;} Move;
+/* Adjacent destinations share the same upper five trits, except
+   across a multiple of 243. Index the last mask by the upper half
+   of its operand, keeping discovery order for equal costs. */
+static unsigned char finalMask[243][33],finalCount[243];
+static void pointerMasks(int lo,int hi){
+    for(int x=0;x<243;x++){
+        int n=0;
+        for(int i=0;i<nm;i++){
+            int v=muValue[i],y=low[v%MEM/243][x]+(v<MEM?243:0);
+            if(y==lo||y==hi)finalMask[x][n++]=i;
+        }
+        finalMask[x][n++]=nm;
+        finalCount[x]=n;
+    }
+}
 static void pointerMoves(Move *m,int base,int x,int cost,unsigned seq,int depth){
-    for(int i=0;i<=nm;i++){
+    int h=x%MEM/243;
+    int count=depth==1?finalCount[h]:nm+1;
+    for(int j=0;j<count;j++){
+        int i=depth==1?finalMask[h][j]:j;
         int y=wordOp(i,x);
         if(y<0)continue;
         int c=cost+price[i]+(seq!=0);
@@ -629,16 +662,17 @@ typedef struct {
     int len,rows,acc[NROW],load[NROW],until[NROW],via[NROW];
     unsigned char cmd[NROW][NCOL],seed[NCOL];
 } Stripe;
-typedef uint64_t Pattern;
+typedef uint32_t Pattern;
 /* Ten triplets and two possible leading trits fit in 32 bits.
    Keep the full rank (including priced passes) in the other half. */
-typedef struct {uint32_t key;unsigned stamp:15,depth:17;} SeenMU;
+typedef uint64_t SeenMU;
 static SeenMU seenMU[65536];
 static Pattern masksMU[FAR],startsMU[8];
 static int budgetMU,stampMU,seedMU[8],nstartMU,valueMU;
+static Pattern operandsMU[NROW+32];
 static int sweepOrder;
 #ifdef _OPENMP
-#pragma omp threadprivate(sweepOrder,seenMU,stampMU,budgetMU,seedMU,nstartMU,valueMU,startsMU)
+#pragma omp threadprivate(operandsMU,sweepOrder,seenMU,stampMU,budgetMU,seedMU,nstartMU,valueMU,startsMU)
 #endif
 static void nextMU(void){
     if(++stampMU==32768){memset(seenMU,0,sizeof seenMU);stampMU=1;}
@@ -652,12 +686,24 @@ static void masksInit(void){
 }
 /* A triplet gives the permitted values of one trit. Invert all ten
    trits and the repeated leading trit in parallel. */
-static Pattern undoMU(Pattern w,int a){
+static inline Pattern excludeMU(Pattern w){
+    /* A lone zero rules out an accumulator zero, and a lone
+       one rules out a one. Reuse this test for every row. */
+    Pattern t=(w>>2)&011111111111ULL;
+    Pattern z=w&011111111111ULL,o=(w>>1)&011111111111ULL;
+    Pattern both=(z^o)&~t;
+    return w&(both|(both<<1));
+}
+static inline Pattern fromOperand(Pattern w,Pattern b){
     const Pattern one=011111111111ULL;
-    Pattern b=masksMU[a],z=w&one,o=(w>>1)&one,t=(w>>2)&one;
+    Pattern z=w&one,o=(w>>1)&one,t=(w>>2)&one;
     Pattern first=b&one,last=b>>2&one;
-    Pattern x=(first&o)|(~first&z),y=(~last&x)|(last&t),u=(~last&t)|(last&o);
-    return (x|y|u)==one?x|(y<<1)|(u<<2):0;
+    Pattern x=z^(first&(z^o));
+    return x|((x^(last&(x^t)))<<1)|((t^(last&(t^o)))<<2);
+}
+static Pattern undoMU(Pattern w,int a){
+    Pattern b=masksMU[a];
+    return (b&excludeMU(w))?0:fromOperand(w,b);
 }
 /* Work backward from a desired pointer. One ternary pattern describes
    every predecessor reaching it with the same sequence of masks. */
@@ -665,8 +711,9 @@ static void precedeMU(Pattern w,int end,int span,Move *moves,int cost,unsigned s
     if(depth){
         SeenMU *s=seenMU+((w*0x9E3779B97F4A7C15ULL)>>48);
         int rank=cost+depth*128;
-        if(s->stamp==stampMU&&s->key==w&&s->depth<=(unsigned)rank)return;
-        *s=(SeenMU){w,stampMU,rank};
+        uint64_t tag=((uint64_t)w<<32)|((unsigned)stampMU<<17);
+        if((*s>>17)==(tag>>17)&&*s<=(tag|rank))return;
+        *s=tag|rank;
         /* Test all nearby pointers whose low trits satisfy the mask. */
         if(w&(1ULL<<30))for(int j=1;j<=span;j++){
             Pattern x=masksMU[end-j];
@@ -687,22 +734,58 @@ static void precedeMU(Pattern w,int end,int span,Move *moves,int cost,unsigned s
     }
 }
 static int rowOrder[NROW+1];
-static int stripeSearch(Stripe *r,Pattern w,int stop,int extra,int room){
-    if(!room)extra=0;
+static inline int visitStripe(Stripe *r,Pattern w,int stop,int extra){
     if(--budgetMU<0)return 0;
     SeenMU *s=seenMU+((w*0x9E3779B97F4A7C15ULL)>>48);
-    if(s->stamp==stampMU&&s->key==w&&s->depth>=(unsigned)(stop+128*extra))return 0;
-    *s=(SeenMU){w,stampMU,stop+128*extra};
-    if((w&(1ULL<<30))&&((w>>18)&01111)==01111){
+    uint64_t tag=((uint64_t)w<<32)|((unsigned)stampMU<<17);
+    tag|=stop+128*extra;
+    if((*s^tag)<(1u<<17)&&*s>=tag)return 0;
+    *s=tag;
+    /* A seed is below 127, so its five highest trits are zero. */
+    if((w&(011111u<<18))==(011111u<<18)){
         for(int i=0;i<nstartMU;i++)if((startsMU[i]&w)==startsMU[i]){
             r->seed[r->len]=valueMU=seedMU[i];return 1;
         }
     }
+    return 2;
+}
+/* Without a spare sweep, only the existing rows are reachable.
+   The final row can also rotate, whatever accumulator it carries. */
+static int finishStripe(Stripe *r,Pattern w,int stop){
+    int seen=visitStripe(r,w,stop,0);
+    if(seen!=2)return seen;
+    Pattern ban=excludeMU(w);
+    for(int j=stop-1;j>=0;j--){
+        int i=sweepOrder==3?stop-1-j:j;
+        if(i==stop-1)for(int bits=(w>>30)&(w>>27)&3;bits;bits&=bits-1){
+            Pattern p=bits&-bits,x=((w<<3)&((1ULL<<30)-1))|p|(p<<30);
+            if(x!=w&&(i?finishStripe(r,x,i):visitStripe(r,x,0,0)==1)){
+                r->cmd[i][r->len]='*';
+                r->acc[i]=valueMU=wordOp(nm,valueMU);
+                return 1;
+            }
+            if(budgetMU<=0)return 0;
+        }
+        if(!operandsMU[i])continue;
+        if(operandsMU[i]&ban)continue;
+        Pattern x=fromOperand(w,operandsMU[i]);
+        if(x&&x!=w&&(i?finishStripe(r,x,i):visitStripe(r,x,0,0)==1)){
+            r->cmd[i][r->len]='p';
+            r->acc[i]=valueMU=muOp(r->acc[i],valueMU);
+            return 1;
+        }
+        if(budgetMU<=0)return 0;
+    }
+    return 0;
+}
+static int stripeSearch(Stripe *r,Pattern w,int stop,int extra,int room){
+    if(!extra||!room)return finishStripe(r,w,stop);
+    int seen=visitStripe(r,w,stop,extra);
+    if(seen!=2)return seen;
     int rows=r->rows;
-    /* The cheapest new pass can expose a shorter path than the
-       first free pass. Try both orders at every run boundary. */
-    int lead=extra?sweepOrder:0;
-    for(int j=stop-1;j>=(extra?-nm-1:0);j--){
+    int lead=sweepOrder;
+    Pattern ban=excludeMU(w);
+    for(int j=stop-1;j>=-nm-1;j--){
         int act=j>=stop-lead?j-stop:j>=-lead?j+lead:j;
         if(sweepOrder==3&&act>=0)act=stop-1-act;
         int k=act<0?rowOrder[-act-1]:0;
@@ -714,17 +797,16 @@ static int stripeSearch(Stripe *r,Pattern w,int stop,int extra,int room){
                 continue;
             }
         }
-        /* An unused pass can rotate, regardless of its incoming A.
-           A later rotation leaves all the earlier passes available. */
         int rotate=act==stop-1&&act>=0;
         for(int h=rotate;h>=0;h--){
             int rot=h||(act<0&&k==nm);
-            if(!rot&&act>=0&&r->acc[act]<0)continue;
+            if(!rot&&act>=0&&!operandsMU[act])continue;
+            if(!rot&&(operandsMU[act<0?NROW+k:act]&ban))continue;
             int bits=rot?((w>>30)&(w>>27)&3):1;
             while(bits){
                 int p=bits&-bits;bits-=p;
                 Pattern prev=rot?((w<<3)&((1ULL<<30)-1))|p|((Pattern)p<<30):
-                    undoMU(w,act<0?muValue[k]:r->acc[act]);
+                    fromOperand(w,operandsMU[act<0?NROW+k:act]);
                 if(prev&&prev!=w&&stripeSearch(r,prev,act<0?stop:act,extra-toll,room-(act<0))){
                     int i=(act<0?stop:act)+r->rows-rows;
                     if(act<0){
@@ -762,31 +844,68 @@ static void sweepEnds(Stripe *r){
 /* Keep the uniform search orders as candidates. In the mixed
    order, price each extension before choosing a mask for the next
    word. Order two charges the mask load and the prefix it crosses. */
-static int extendStripe(Stripe *run,int v,int exitCost,int plan){
+static int extendStripe(Stripe *run,int v,int exitCost,int plan,int *slope){
+    int high=INT32_MAX,first=-1,last=-1;
+    int common=0;
     int best=INT32_MAX;
     Stripe opt;
+    /* Until the successful unwind the rows never change. */
+    for(int i=0;i<run->rows;i++)operandsMU[i]=run->acc[i]<0?0:masksMU[run->acc[i]];
+    for(int i=0;i<nm;i++)operandsMU[NROW+i]=masksMU[muValue[i]];
     for(int pass=0;pass<(plan==3?4:1);pass++){
         int order=plan==3?pass:plan;
         sweepOrder=(int[]){0,1,3,2}[order];
+        /* With no spare rows sweep orders 0, 1 and 2 traverse the same
+           tree. A completed search is decisive for all three. */
+        int same=pass&&sweepOrder!=3;
+        if(same&&common>0)continue;
         Stripe t=*run;
-        for(int extra=0;extra<=7&&run->rows+extra<=26;extra++){
+        for(int extra=same&&common<0;extra<=7&&run->rows+extra<=26;extra++){
             budgetMU=order==1?12000:3800;nextMU();
             int budget=sweepOrder==2?(run->len+12)*extra:extra;
-            if(!stripeSearch(&t,masksMU[v],t.rows,budget,26-t.rows))continue;
+            if(!stripeSearch(&t,masksMU[v],t.rows,budget,26-t.rows)){
+                if(!pass&&!extra&&budgetMU>0)common=-1;
+                continue;
+            }
+            if(!pass&&!extra)common=1;
             assert(valueMU==v);
             sweepEnds(&t);
-            int cost=0;
+            int cost=0,returns=0;
             for(int k=0;k<t.rows;k++){
                 int end=t.len+1+exitCost;
                 if(t.until[k])end=t.until[k]+2+muStride-1-t.via[k]%muStride;
+                else returns++;
                 cost+=price[t.load[k]]+end;
             }
-            if(cost<best){best=cost;opt=t;}
+            if(cost<best){best=cost;opt=t;first=pass;*slope=returns;}
+            cost+=returns*(muStride-1);
+            if(cost<high){high=cost;last=pass;}
             break;
         }
     }
+    if(first!=last)*slope=-1;
     if(best<INT32_MAX)*run=opt;
     return best;
+}
+typedef struct {int cost,slope;Stripe run;} SweepOption;
+static void sweepOptions(int start,int i,int count,const int *data,const int *exitCost,int plan,SweepOption *out){
+    int used=0;
+    Stripe run={0};
+    for(int j=i;j<count&&run.len<NCOL;j++,run.len++){
+        int q=start+j,v=data[j];
+        for(int k=0;k<run.rows;k++)run.cmd[k][run.len]='o';
+        if(v==EMPTY||v==SCRATCH||valid(q,v)){run.seed[run.len]=muImage[q];sweepEnds(&run);continue;}
+        assert(v>=0&&v<FAR);
+        nstartMU=0;
+        for(int h=muStride-1;h>=0;h--)for(int a=33;a<=126;a++){
+            if(a%muStride!=h||!valid(q,a)||(!run.rows&&(a<43||a>95)))continue;
+            startsMU[nstartMU]=masksMU[a];seedMU[nstartMU++]=a;
+        }
+        int slope=0,extra=extendStripe(&run,v,exitCost[j+1],plan,&slope);
+        if(extra==INT32_MAX)break;
+        out[used++]=(SweepOption){extra,slope,run};
+    }
+    if(used<NCOL)out[used].cost=INT32_MAX;
 }
 /* Choose run boundaries by total image cost. A following run's
    first untouched glyph supplies the return after each sweep. */
@@ -811,63 +930,74 @@ static void stripesMU(int start,int count,int *data){
     for(int i=0;i<count;i++)if(data[i]==PAD){
         int x=33;while(!quiet(start+i,x))x++;data[i]=x;
     }
-    for(int i=count;i-->0;){
-        int first=start+i;
-        Stripe *t=r+i;
-        int x=muImage[first];
-        t->len=1;t->seed[0]=x;after[i]=after[i+1];
-        cost[i]=cost[i+1];
-        if(data[i]!=EMPTY&&data[i]!=SCRATCH&&!valid(first,data[i])){
-            mc=save;md=1;usePrice=1;muSet(29,first-1);usePrice=0;
-            /* Price every incoming move once, at its destination. */
-            after[i]=i;
-            int load=mc-save+1;
-            int span=i<MU_RUN?i:MU_RUN;
-            Move *delta=back[i%(MU_RUN+1)];
-            for(int j=1;j<=span;j++)delta[j].cost=load-1,delta[j].seq=0;
-            nextMU();precedeMU(masksMU[first-1],first-1,span,delta,0,0,0);
-            setup[i]=load-1;
-            t->rows=-1;cost[i]+=load+125;
-            /* Orders are independent. Compare them in their original
-               sequence so ties are identical with any worker count. */
-            Stripe choice[4];
-            int best[4];
-            #ifdef _OPENMP
-            #pragma omp parallel for num_threads(workers()<4?workers():4) if(count>48)
-            #endif
-            for(int plan=0;plan<4;plan++){
-                Stripe run={0};
-                best[plan]=cost[i];
-                for(int j=i;j<count&&run.len<NCOL;j++,run.len++){
-                    int q=start+j,v=data[j];
-                    for(int k=0;k<run.rows;k++)run.cmd[k][run.len]='o';
-                    if(v==EMPTY||v==SCRATCH||valid(q,v)){run.seed[run.len]=muImage[q];sweepEnds(&run);continue;}
-                    assert(v>=0&&v<FAR);
-                    nstartMU=0;
-                    for(int h=muStride-1;h>=0;h--)for(int a=33;a<=126;a++){
-                        if(a%muStride!=h||!valid(q,a)||(!run.rows&&(a<43||a>95)))continue;
-                        startsMU[nstartMU]=masksMU[a];seedMU[nstartMU++]=a;
+    /* Batch adjacent starts with return costs in [2,1+muStride].
+       Each choice costs a fixed prefix plus one return per open row.
+       A winner at both endpoints wins throughout. Replay a mixed
+       order only if a different price could change its choices. */
+    int batch=1;
+#ifdef _OPENMP
+    if(count>48)batch=workers();
+#endif
+    SweepOption (*option)[4][NCOL]=allocate(batch,sizeof *option);
+    for(int end=count;end;){
+        int lo=end-1;
+        while(lo&&end-lo<batch&&muImage[start+lo]>=43&&muImage[start+lo]<=95)
+            exitCost[lo--]=2;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic) num_threads(workers()<4*(end-lo)?workers():4*(end-lo)) if(count>48&&workers()>1)
+#endif
+        for(int p=0;p<4*(end-lo);p++){
+            int i=lo+p%(end-lo),plan=3-p/(end-lo);
+            if(data[i]!=EMPTY&&data[i]!=SCRATCH&&!valid(start+i,data[i]))
+                sweepOptions(start,i,count,data,exitCost,plan,option[i-lo][plan]);
+        }
+        for(int i=end;i-->lo;){
+            int first=start+i;
+            Stripe *t=r+i;
+            int x=muImage[first];
+            t->len=1;t->seed[0]=x;after[i]=after[i+1];
+            cost[i]=cost[i+1];
+            if(data[i]!=EMPTY&&data[i]!=SCRATCH&&!valid(first,data[i])){
+                mc=save;md=1;usePrice=1;muSet(29,first-1);usePrice=0;
+                /* Price every incoming move once, at its destination. */
+                after[i]=i;
+                int load=mc-save+1;
+                int span=i<MU_RUN?i:MU_RUN;
+                Move *delta=back[i%(MU_RUN+1)];
+                for(int j=1;j<=span;j++)delta[j].cost=load-1,delta[j].seq=0;
+                nextMU();precedeMU(masksMU[first-1],first-1,span,delta,0,0,0);
+                setup[i]=load-1;
+                t->rows=-1;cost[i]+=load+125;
+                int fixed=end;
+                if(muStride>1)for(int k=0;k<NCOL;k++){
+                    SweepOption *o=option[i-lo][3]+k;
+                    if(o->cost==INT32_MAX||i+o->run.len+1>=end)break;
+                    if(o->slope<0&&exitCost[i+o->run.len+1]!=2){
+                        sweepOptions(start,i,count,data,exitCost,3,option[i-lo][3]);
+                        fixed=i;break;
                     }
-                    int extra=extendStripe(&run,v,exitCost[j+1],plan);
-                    if(extra==INT32_MAX)break;
-                    int sum=load+cost[j+1]+extra;
+                }
+                for(int p=0;p<4;p++)for(int k=0;k<NCOL;k++){
+                    SweepOption *o=option[i-lo][p]+k;
+                    if(o->cost==INT32_MAX)break;
+                    int j=i+o->run.len;
+                    int sum=load+cost[j+1]+o->cost;
+                    if(j+1<(p==3?fixed:end))sum+=(exitCost[j+1]-2)*o->slope;
                     int to=after[j+1];
-                    run.shift=0;
+                    unsigned shift=0;
                     if(to<count&&to-i<=MU_RUN){
                         Move m=back[to%(MU_RUN+1)][to-i];
-                        sum+=m.cost-setup[to];
-                        run.shift=m.seq;
+                        sum+=m.cost-setup[to];shift=m.seq;
                     }
-                    if(sum<best[plan]){best[plan]=sum;choice[plan]=run;}
+                    if(sum<cost[i]){cost[i]=sum;*t=o->run;t->len++;t->shift=shift;}
                 }
+                x=t->seed[0];
             }
-            for(int p=0;p<4;p++)if(best[p]<cost[i]){
-                cost[i]=best[p];*t=choice[p];t->len++;
-            }
-            x=t->seed[0];
+            exitCost[i]=x<43||x>95?exitCost[i+1]+1:2+muStride-1-x%muStride;
         }
-        exitCost[i]=x<43||x>95?exitCost[i+1]+1:2+muStride-1-x%muStride;
+        end=lo;
     }
+    free(option);
     for(int i=0;i<count;i+=r[i].len)memcpy(muImage+start+i,r[i].seed,r[i].len);
     mc=save;md=where;recordMU=1;
     unsigned plan=0;
@@ -913,6 +1043,7 @@ static void muBlock(int first,int count,int *data){
         if(i==count){stripesMU(first,count,data);return;}
     }
     Move (*shifts)[MU_RUN+1]=joint?allocate(count,sizeof *shifts):NULL;
+    int rowLow=-1,rowHigh=-1;
     cost[count]=0;
     for(int j=count-1;j>=0;j--){
         int v=data[j],q=first+j;
@@ -951,7 +1082,11 @@ static void muBlock(int first,int count,int *data){
         cost[j]=INT32_MAX;path[j]=0;
         Move movesTo[MU_RUN+1];
         for(int i=1;i<=MU_RUN;i++)movesTo[i]=(Move){i+j<count?setup[j+i]:0,0};
-        if(first<FAR)pointerMoves(movesTo,q-1,q-1,0,0,3);
+        if(first<FAR){
+            int lo=q/243,hi=(q+MU_RUN-1)/243;
+            if(lo!=rowLow||hi!=rowHigh){rowLow=lo;rowHigh=hi;pointerMasks(lo,hi);}
+            pointerMoves(movesTo,q-1,q-1,0,0,3);
+        }
         if(joint){memcpy(shifts[j],movesTo,sizeof movesTo);continue;}
         /* cost[j] excludes the pointer setup at j. Destination i
            opens the next group. Omit holes, which require no visits. */
@@ -1125,7 +1260,6 @@ static int keyLayout(void){
     }
     /* Repair collisions on the full address. Replies with identical
        effects can share a row. Fall back if the bounded search fails. */
-    initLow();
     int bad=0,cost=collisions(&bad);
     for(int t=0;cost&&t<40000;t++){
         int other=0;

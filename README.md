@@ -40,6 +40,8 @@ The counter writes program output to standard output and the instruction count t
 
 For a weighted contest, `-golf=weights.txt` reads `sum` or `unique` followed by 94 whitespace-separated integers in 1..65535, one per graphic ASCII character in ascending order from `!` to `~`. The cost applies to every occurrence or once per distinct byte, respectively. All padding and data count. A large weight discourages a character. Verify any hard exclusions on the finished file. The weighted search can also delay a write to get a cheaper instruction glyph.
 
+For Malbolge, a file with `counts` followed by 94 integers in 0..65535 sets exact byte counts in the same order. Use `-golf=file -t mb` with a closed flag loop. The assembler matches unused positions after the program to legal characters. It fails if the loop or suffix cannot fit.
+
 For either Malbolge target, a `-golf=file` cost file may instead set a fixed I/O schedule. The solver gets the required writes from the assembly. It searches all eight legal glyphs at each source position, propagating constraints through the changing memory, accumulator and input position on every path. A conflict or exhausted search fails the build.
 
 * Start with `schedule` and the byte budget, optionally followed by `!` and forbidden characters.
@@ -70,7 +72,7 @@ done:
 
 Use one instruction per line. A label ending in a colon may appear alone or before an instruction. Whitespace and commas separate operands. A semicolon starts a comment. Names are case sensitive and use letters, digits and underscores, beginning with a letter or underscore. Labels, registers and flags have separate namespaces. The assembler supplies a final halt on fallthrough. A trailing label also names a halt, even after an unconditional jump.
 
-Assign each register before reading it on every reachable path. Destinations come first. A byte is a decimal number in 0..255, a single quoted byte like `'A'`, or a bare parenthesis. Double quoted strings support `\\`, `\"`, `\n`, `\r`, `\t` and `\xHH`. For example, `out "Hi!\n"` emits four bytes.
+Assign each register before reading it on every reachable path. Destinations come first. A byte is a decimal number in 0..255, a single quoted byte like `'A'`, or a bare parenthesis. Double quoted strings support `\`, `\"`, `\n`, `\r`, `\t` and `\xHH`. For example, `out "Hi!\n"` emits four bytes.
 
 ### Data and control
 

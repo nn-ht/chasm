@@ -4,7 +4,7 @@
 /* D visits 58, 59, then resets through 60. Search short sequences
    computing both pointers. The first rotation discards unknown A. */
 typedef struct {int c,d,a;unsigned path;} Launch;
-static int packedLimit;
+static int packedLimit,pricedReplies;
 static int longer;
 #ifdef _OPENMP
 #pragma omp threadprivate(longer)
@@ -21,20 +21,20 @@ static void launches(Atlas *t,int x,int y,int a,unsigned path,int depth){
         int p=k/3,q=k%3,b=left[p],e=y,u=p==2?a:b;
         if(q!=2)u=e=q?r:mixByte(u,e);
         unsigned w=8*path+k;
-        if(e>=(refine?120:160)&&b-e>=(prospect?8:10)&&b-e<=(t->spread?18000:1200)&&b+3<MEM&&(!t->at[b].c||e+1>t->at[b].d)){
+        if(e>=(refine?120:160)&&b-e>=(aligning>=4?5:prospect?8:10)&&b-e<=(t->spread?18000:1200)&&b+3<MEM&&(!t->at[b].c||e+1>t->at[b].d)){
             t->at[b]=(Launch){b+2,e+1,u,w};
             if(b>t->high)t->high=b;
         }
         /* The first walk has room for ten triples. Keep the
            best nine-triple route separately for the second. */
-        if(longer&&depth<9&&e>=120&&b-e>=8&&b-e<=1200&&b+3<MEM&&
+        if(longer&&depth<9&&e>=120&&b-e>=(aligning>=4?5:8)&&b-e<=1200&&b+3<MEM&&
             (!t->at[b+MEM].c||e+1>t->at[b+MEM].d))t->at[b+MEM]=(Launch){b+2,e+1,u,w};
         if(depth<8+longer)launches(t,b,e,u,w,depth+1);
     }
 }
 /* Launch addresses depend on the initial operands and the walk
    constraints, independently of the output order and beam width. */
-static Atlas maps[13][32];
+static Atlas maps[15][32];
 static Atlas launchMap(int pass,int high,int spread,int x,int y){
     Atlas *p=&maps[pass][!!high+2*!!prospect+4*refine+8*longer+16*spread],t;
 #ifdef _OPENMP
@@ -217,14 +217,12 @@ done:
 }
 static void supply(int k,int offset){
     feed=allocate(MEM,sizeof *feed);
-    feedAt=allocate(MEM*12,sizeof *feedAt);
     for(int i=0;i<MEM;i++)feed[i]=-1;
     for(InputRow *r=inputs;r;r=r->prev)
         if(r->pos>offset&&r->pos-offset<=MEM)feed[r->pos-offset-1]=r->val[k];
 }
 static void drain(void){
     free(feed);feed=NULL;
-    free(feedAt);feedAt=NULL;
 }
 enum { NORMAL_BEAM, NARROW_BEAM, FULL_BEAM, WIDE_BEAM, FAST_BEAM };
 /* Count the preamble and selected arm, including the jump and
@@ -233,9 +231,82 @@ static int stepsByPath[PATH_LIMIT];
 #ifdef _OPENMP
 #pragma omp threadprivate(stepsByPath)
 #endif
+/* Different selectors can land at the same pair of cursors.
+   Only the bytes at or ahead of D can affect the search.
+   Match those operands too, including any encrypted ones. */
+typedef struct {
+    int key[16],*input,limit;
+    unsigned char *text,*suffix;
+    Choice result;
+#ifdef _OPENMP
+    omp_lock_t lock;
+#endif
+} Arm;
+static Arm arms[128];
+static int armCount;
+static void searchArm(Choice *best,Launch l,int end,int width,const unsigned char *text){
+    int span=end>l.d?end-l.d:0;
+    int limit=ceiling?ceiling:INT32_MAX;
+    int used=feed?MEM:0;
+    while(used>1&&feed[used-1]==-1)used--;
+    int bytes=used*(int)sizeof *feed;
+    int key[]={l.c,l.d,l.a,n,width,bytes,allowEOF,aligning,prospect,frontier,
+               packing,refine,linked,span,encrypted,discard};
+    Arm *a=NULL;
+    int owner=0;
+    if(n>=128&&l.c>=end&&!priceFile&&packing&&padRuns==4){
+#ifdef _OPENMP
+        #pragma omp critical(arms)
+#endif
+        {
+            for(int j=0;j<armCount;j++){
+                Arm *q=arms+j;
+                if(!memcmp(key,q->key,sizeof key)&&!memcmp(text,q->text,n-1)&&
+                   (!span||!memcmp(image+l.d,q->text+n,span))&&
+                   (!bytes||!memcmp(feed,q->input,bytes))){a=q;break;}
+            }
+            if(!a&&armCount<128){
+                a=arms+armCount++;owner=1;
+                memcpy(a->key,key,sizeof key);
+                a->text=memcpy(allocate(n+span,1),text,n-1);
+                if(span)memcpy(a->text+n,image+l.d,span);
+                if(bytes)a->input=memcpy(allocate(bytes,1),feed,bytes);
+#ifdef _OPENMP
+                omp_init_lock(&a->lock);
+                omp_set_lock(&a->lock);
+#endif
+            }
+        }
+    }
+#ifdef _OPENMP
+    if(a&&!owner)omp_set_lock(&a->lock);
+#endif
+    /* A failure also rules out tighter ceilings. A successful
+       walk is the same at every looser ceiling, since a ceiling
+       stops a whole search and never selects individual states. */
+    if(!a||owner||(a->result.len?limit<a->limit:limit>a->limit)){
+        overlap(best,l.c,l.c-l.d,1,-end,width);
+        if(!a)return;
+        if(owner||!a->result.len){
+            a->limit=limit;a->result=*best;
+            if(best->len){
+                a->result.steps+=end;
+                a->suffix=memcpy(allocate(best->len-l.d,1),image+l.d,best->len-l.d);
+            }
+        }
+    }else if(a->result.len){
+        *best=a->result;
+        best->steps-=end;
+        for(int i=end;i<l.d;i++)image[i]=code(i,'i');
+        memcpy(image+l.d,a->suffix,best->len-l.d);
+    }
+#ifdef _OPENMP
+    omp_unset_lock(&a->lock);
+#endif
+}
 static int layoutPaths(InputRow *r,InputRow *last,unsigned char (*s)[MEM],int *len,int *lane,int count,int pass,int common,int mode,int order){
     static const int seeds[][2]={{98,75},{98,74},{104,97},{104,58},{104,103},{98,75},{104,75},{76,74},{76,75},
-        {76,97},{59,58},{104,103},{59,97}};
+        {76,97},{59,58},{104,103},{59,97},{76,97},{41,74}};
     int x=seeds[pass][0],y=seeds[pass][1];
     int gap=last->pos-r->pos,high=common||r->pos>7||gap>8||(gap&&pass&&!refine);
     int direct=order>=count;
@@ -291,6 +362,9 @@ static int layoutPaths(InputRow *r,InputRow *last,unsigned char (*s)[MEM],int *l
                 if(!longer&&direct&&i==2&&a.path>=(1u<<27))continue;
                 if(a.d<(pass&&aligning!=2&&!fast?floor:end))continue;
                 int price=e+(pass==3&&a.c-a.d>20?len[k]/6:0);
+                /* Leave room for alternate spellings of the last
+                   two writes without opening a long gap. */
+                if(aligning==8&&i==count-1)price+=4*abs(a.c-a.d-10);
                 if(prospect&&a.c-a.d>14)price+=(a.c-a.d)/3+len[k]/4;
                 if(fast){
                     /* Keep D behind the output. Every untouched operand
@@ -331,16 +405,22 @@ static int layoutPaths(InputRow *r,InputRow *last,unsigned char (*s)[MEM],int *l
         if(mode==NARROW_BEAM)width=18;
         if(mode==FULL_BEAM)width=aligning?36:prospect?(n>1200?144:68):pass==3?84:pass?36:24;
         if(mode==WIDE_BEAM)width=128;
+        if(aligning>=3)width=aligning==6?352:aligning==3?128:112;
+        if(aligning>=7)width=n<50?80:256;
         if(fast)width=spread?(n>1000?14:32):48;
         /* Each later arm needs a write for every byte and an
            instruction between adjacent writes of different values. */
         ceiling=packedLimit;
+        /* Once a complete layout fits, later exhaustive size trials
+           must improve it. Leave the failure-sensitive probes alone. */
+        if(golf&&mbSize&&(mode==FULL_BEAM||mode==WIDE_BEAM||aligning>=3||linked)
+           &&(!ceiling||mbSize<ceiling))ceiling=mbSize;
         if(ceiling)for(int j=i+1;j<count;j++){
             int u=(j+order)%count;
             ceiling-=len[u]-common+1;
             for(int z=common+1;z<len[u];z++)ceiling-=s[u][z]!=s[u][z-1];
         }
-        overlap(&best,l.c,l.c-l.d,1,-end,width);
+        searchArm(&best,l,end,width,s[k]+common);
         /* Widen the final long path. There is no following block
            whose placement could be displaced by this search. */
         if(pass==3&&i==count-1&&n>2048&&(!best.len||mode==FULL_BEAM)){
@@ -445,10 +525,21 @@ static void searchPaths(Trial *jobs,int total,unsigned char *out,InputRow *r,Inp
     for(int k=0;k<count;k++)large+=len[k];
     Trial state=planTrial(0,0,0,0);
     int eof=allowEOF;
+    /* Start the widest single-stream trials first. Workers still
+       store each result in its original slot for stable tie breaks. */
+    int order[20];
+    assert(total<=20);
+    for(int i=0;i<total;i++){
+        int j=i;
+        if(count==1&&large>200)
+            while(j&&jobs[order[j-1]].order<jobs[i].order){order[j]=order[j-1];j--;}
+        order[j]=i;
+    }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) if(total>1&&large>200) num_threads(workers())
 #endif
-    for(int i=0;i<total;i++){
+    for(int job=0;job<total;job++){
+        int i=order[job];
         Trial *t=jobs+i;
         unsigned char *old=image;
         Ins *input=src;
@@ -599,7 +690,29 @@ static int caseText(int m){
                 prospect=6;jobs[total++]=planTrial(46,9,5,160);
                 if(reads){packing=6;aligning=1;jobs[total++]=planTrial(46,9,5,64);}
             }
-            searchPaths(jobs,total,out,r,last,s,len,lane,count);
+            /* A decoder can beat even a hypothetical stream with
+               one calculation between each pair of distinct bytes.
+               Start with an ordinary path so a failed direct build
+               still falls through to the register linker. */
+            int firstJob=0;
+            if(golf&&!priceFile&&old==len[0]+1&&has[OUT]==old-1&&!has[JMP]&&
+               len[0]>=7000&&!firstOpen&&J==94*603+60){
+                int least=len[0]+46;
+                for(int i=1;i<len[0];i++)least+=s[0][i]!=s[0][i-1];
+                if(least>14000){
+                    searchPaths(jobs,1,out,r,last,s,len,lane,count);
+                    firstJob=1;
+                    if(jobs[0].len){
+                        Ins *tmp=src;src=orig;n=old;
+                        memcpy(image,out,mbSize=jobs[0].len);
+                        compareReader(0);
+                        src=tmp;
+                        if(mbSize<least){pricedReplies=1;goto chosen;}
+                        mbSize=0;
+                    }
+                }
+            }
+            searchPaths(jobs+firstJob,total-firstJob,out+firstJob*MEM,r,last,s,len,lane,count);
             for(int i=0;i<total;i++){
                 if(i==extra&&!best.len)break;
                 if(jobs[i].len)offer(&best,out+i*MEM,jobs[i].len,jobs[i].steps[0]);
@@ -634,6 +747,7 @@ static int caseText(int m){
             if(golf&&!firstOpen&&(!nflags||inputs->pos>1)&&count==columns&&J==94*603+60&&totalBytes>=3900){
                 int heap=isHeap,pointers=ptrTest;
                 Ins *tmp=src;src=orig;n=old;
+                pricedReplies=1;
                 if(packedReplies(MEM)){
                     memcpy(saved,image,packed=mbSize);
                     packedLimit=packed;
@@ -665,6 +779,27 @@ static int caseText(int m){
                 for(int i=0;i<2;i++)if(jobs[i].len&&(!mbSize||jobs[i].len<mbSize))
                     memcpy(saved,out+i*MEM,mbSize=jobs[i].len);
                 longer=linked=refine=0;
+            }
+            /* A later byte can sometimes distinguish all three paths
+               without combining two input positions. */
+            InputRow *selector=r;
+            if(golf&&!mbSize&&!packed&&!nflags&&brief&&count==3&&columns==3&&
+               r!=last&&last->pos<=7&&inputs->pos>=128&&totalBytes>=3900&&
+               changes*4>totalBytes*3&&last->val[0]!=last->val[1]&&
+               last->val[1]!=last->val[2]&&last->val[0]!=last->val[2])selector=last;
+            /* Price a narrow copy alignment first. On large, scattered
+               streams start with the linked search instead of sweeping
+               every width of the same unaligned layouts. */
+            if(golf&&!mbSize&&!nflags&&count==3&&columns==3&&inputs->pos>=128&&
+               selector==last&&totalBytes>=3900&&estimate>=16000&&(!packed||packed>=20000)){
+                prospect=packing=6;aligning=1;
+                jobs[0]=planTrial(1,0,0,0);
+                searchPaths(jobs,1,out,selector,last,s,len,lane,count);
+                aligning=0;
+                if(jobs[0].len>=20000){
+                    if(packed&&packed<=jobs[0].len)mbSize=packed;
+                    else memcpy(saved,out,mbSize=jobs[0].len);
+                }
             }
             if(!mbSize)for(int search=golf;search>=golf-2;search--){
                 if(search<0&&!mbSize)break;
@@ -791,12 +926,48 @@ static int caseText(int m){
                     memcpy(saved,out+i*MEM,mbSize=jobs[i].len);
                 longer=linked=refine=0;
             }
+            /* On long input-dependent arms, rank copies against the
+               best remaining alignment instead of forcing a read. */
+            if(golf&&mbSize>=20000&&count==3&&columns==3&&selector==last&&inputs->pos>=128){
+                int first=0;
+                for(int i=1;i<3;i++)if(len[i]<len[first])first=i;
+                int trials=0;
+                prospect=6;packing=10;frontier=refine=linked=longer=1;
+                if(inputs->pos>=2048){
+                    aligning=3;
+                    jobs[trials++]=planTrial(9,0,0,3+(first+1)%3);
+                    jobs[trials++]=planTrial(9,0,0,3+(first+2)%3);
+                }
+                /* Reserve separate maps for closer data cursors. */
+                aligning=4;jobs[trials++]=planTrial(13,0,0,4);
+                aligning=5;jobs[trials++]=planTrial(13,0,0,5);
+                aligning=6;jobs[trials++]=planTrial(14,0,0,5);
+                aligning=7;
+                jobs[trials++]=planTrial(14,0,0,5);
+                if(inputs->pos>totalBytes)jobs[trials++]=planTrial(13,0,0,4);
+                if(brief)jobs[trials++]=planTrial(13,0,0,5);
+                if(selector!=r){
+                    aligning=8;jobs[trials++]=planTrial(14,0,0,5);
+                }
+                searchPaths(jobs,trials,out,selector,last,s,len,lane,count);
+                for(int i=0;i<trials;i++)if(jobs[i].len&&jobs[i].len<mbSize)
+                    memcpy(saved,out+i*MEM,mbSize=jobs[i].len);
+                longer=linked=refine=0;
+            }
             if(!mbSize)mbSize=packed;
             memcpy(image,saved,mbSize);free(saved);
-            for(int j=0;j<13;j++)for(int k=0;k<32;k++)free(maps[j][k].at);
+            for(int j=0;j<15;j++)for(int k=0;k<32;k++)free(maps[j][k].at);
             memset(maps,0,sizeof maps);
         }
 chosen:
+        while(armCount){
+            Arm *a=arms+--armCount;
+#ifdef _OPENMP
+            omp_destroy_lock(&a->lock);
+#endif
+            free(a->input);free(a->text);free(a->suffix);
+            *a=(Arm){0};
+        }
         free(out);
         frontier=aligning=prospect=padRuns=packing=allowEOF=0;
         ok=mbSize!=0;

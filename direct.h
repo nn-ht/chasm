@@ -2,7 +2,7 @@
 /* Direct lowering for streams, literals and simple loops. The layout
    must keep every instruction and operand valid on its actual visit.
    No thread or heap is needed. */
-typedef struct {int a,prev;unsigned char byte,op;} Step;
+typedef struct {int a,prev;unsigned char byte,op;uint16_t read;} Step;
 static Step initial[MEM*12],*bfs=initial;
 static int visitA[65536],turn;
 #ifdef _OPENMP
@@ -14,9 +14,8 @@ static int glyphAt(int m,int pos,int index){
 static int mixByte(int a,int b){return low[a%243][b%243]+243*low[a/243][b/243];}
 static int twice;
 static int literalPath(int m,int d0,int accum,int goal,int h,const unsigned char *fixed){
-    if(m)initLow();
     int lo=0,hi=1;
-    bfs[0]=(Step){accum,-1,0,0};
+    bfs[0]=(Step){accum,-1,0,0,0};
     for(int depth=0;depth<=h&&d0+depth<MEM;depth++){
         int nextIndex=hi;
         turn++;
@@ -31,13 +30,13 @@ static int literalPath(int m,int d0,int accum,int goal,int h,const unsigned char
                     int z=k?ro(v):m?mixByte(y,v):sub(y,v);
                     if(visitA[z]==turn)continue;
                     visitA[z]=turn;
-                    bfs[nextIndex]=(Step){z,i,byte,(k?'*':'p')|(j>=8?128:0)};
+                    bfs[nextIndex]=(Step){z,i,byte,(k?'*':'p')|(j>=8?128:0),0};
                     if(m==2?z==goal:z%256==goal&&(m||z!=F))return nextIndex;
                     nextIndex++;
                 }
             }
             if(visitA[y]!=turn){
-                visitA[y]=turn;bfs[nextIndex++]=(Step){y,i,glyphAt(m,d0+depth,0),'o'};
+                visitA[y]=turn;bfs[nextIndex++]=(Step){y,i,glyphAt(m,d0+depth,0),'o',0};
             }
         }
         lo=hi;hi=nextIndex;
@@ -394,7 +393,7 @@ static int disText(int compact,int eof,int mode,int pair){
                     }
                     if(v<price[next%4]||(pending&&v==price[next%4]&&!open[next%4])){
                         price[next%4]=v;open[next%4]=pending;
-                        bfs[next]=(Step){y,prev,r,delta};
+                        bfs[next]=(Step){y,prev,r,delta,0};
                     }
                 }
                 if(price[next%4]<MEM)next++;
@@ -1158,7 +1157,15 @@ static int direct(int m){
         }
         if(golf&&!priceFile&&n>130&&n<=9000){
             int count=0;
+            /* Price the packed counter before the literal sweeps.
+               A tied literal wins, as when the reader ran last. */
+            if(m==1&&n>=3000&&!firstOpen&&J==94*603+60&&!filterSize&&
+               !packedLimit&&!pricedReplies&&literalStream()&&!has[JMP]&&
+               bitmap()&&bitmapReader(MEM)&&mbSize>14000){
+                length=mbSize;count=INT32_MAX;
+            }
             layoutText(&length,&count);
+            bitmapChosen=count==INT32_MAX;
             if(length){mbSize=length;return 1;}
         }
         int acc=0,count=0;

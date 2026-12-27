@@ -501,6 +501,7 @@ static int priceRuns(int commit){
     }
     return best;
 }
+static int fields,sharedWrite;
 static int runTape(void){
     if(n<3000||n>MEM)return 0;
     endLetters=pairLimit=0;
@@ -523,6 +524,24 @@ static int runTape(void){
         if(phrasePlan==BIGRAMS&&x==pairX&&i+1<n-1&&src[i+1].a==pairY){x=HIGH;i++;}
         lettersIn[endLetters++]=x;
     }
+    /* Three-byte fields need just one trit counter for implicit
+       spaces. A line break sets a flag before the third byte. */
+    if(fields){
+        int m=0;
+        for(int i=0;i<endLetters;){
+            if(lettersIn[i]==DONE){lettersIn[m++]=DONE;i++;continue;}
+            if(i+4>endLetters)return 0;
+            int c=lettersIn[i+3];
+            if(c!=' '&&c!='\n')return 0;
+            for(int j=0;j<3;j++){
+                if(lettersIn[i+j]==DONE||lettersIn[i+j]=='\n')return 0;
+                lettersIn[m++]=lettersIn[i+j];
+                if(j==1&&c=='\n')lettersIn[m++]='\n';
+            }
+            i+=4;
+        }
+        endLetters=m;
+    }
     int seen[HIGH+1]={0},high[RUN_ALPHABET]={0},saved=0;
     rules=mixedRuns=0;longest=1;
     for(int i=0;i<endLetters;){
@@ -542,7 +561,7 @@ static int runTape(void){
        without runs. Each leaf loads one fixed point of crazy. */
     plainRuns=rules>6||2*saved<n;
     int letters=rules,best=priceRuns(0)+54;
-    while(saved>(endLetters+1)/9&&rules<letters+3){
+    while(!fields&&saved>(endLetters+1)/9&&rules<letters+3){
         int symbol=-1,len=0;
         for(int i=0;i<letters;i++)for(int j=2;j<=(runOf[i]==HIGH?4:MAX_RUN)&&j<=high[i];j++){
             runOf[rules]=runOf[i];lengthOf[rules++]=j;
@@ -572,6 +591,62 @@ static int runTape(void){
    actual four-way code lengths, including the stop at each boundary. */
 enum { WORDS=28, WORDLEN=16 };
 static int wordMode,wordCount,wordLen[WORDS],wordData[WORDS][WORDLEN];
+/* A filter often replaces a short prefix and copies the rest of each
+   line. Encode runs of reads and echoes alongside shared literals. */
+enum { SKIP_RUN=12, COPY_RUN=5 };
+static int lineTape,runStart[2][2];
+static int lineReplies(void){
+    static unsigned char path[MEM];
+    int used=0,pos=0;
+    wordCount=0;
+    for(int k=0;k<columns;k++){
+        InputRow *p=inputs;
+        while(p&&p->pos>sourceRow+1)p=p->prev;
+        if(!p||p->pos!=sourceRow+1)return 0;
+        while(pos<n&&src[pos].a!=DONE){
+            int end=pos,len=0;
+            while(end<n&&src[end].a!=DONE&&src[end].a!=10)end++;
+            if(end>=n||src[end].a!=10||!p)return 0;
+            int first=p->pos;
+            while(p&&p->val[k]!=F&&p->val[k]!=10){p=p->next;len++;}
+            if(!p||p->val[k]!=10||p->pos!=first+len)return 0;
+            int skip=len,cut=end;
+            for(InputRow *r=p->prev;skip&&cut>pos&&r->val[k]==src[cut-1].a;r=r->prev)skip--,cut--;
+            if(used+skip+end-pos+2>=MEM)return 0;
+            while(skip>=SKIP_RUN)path[used++]=2,skip-=SKIP_RUN;
+            while(skip-->0)path[used++]=1;
+            while(pos<cut){
+                int j=1;
+                for(;j<=wordCount;j++){
+                    int h=0;
+                    while(h<wordLen[j]&&pos+h<cut&&wordData[j][h]==src[pos+h].a)h++;
+                    if(h==wordLen[j])break;
+                }
+                if(j>wordCount){
+                    if(wordCount==6||cut-pos>WORDLEN)return 0;
+                    wordLen[++wordCount]=cut-pos;
+                    for(int t=pos;t<cut;t++)wordData[j][t-pos]=src[t].a;
+                }
+                path[used++]=4+j;pos+=wordLen[j];
+            }
+            int copy=end-cut+1;
+            while(copy>=COPY_RUN)path[used++]=4,copy-=COPY_RUN;
+            while(copy-->0)path[used++]=3;
+            pos=end+1;
+            if(p->next&&p->next->pos!=p->pos+1)return 0;
+            p=p->next;
+        }
+        if(pos>=n||used>=MEM)return 0;
+        path[used++]=0;pos++;
+    }
+    if(pos!=n||used>=n||!wordCount)return 0;
+    memset(book,0,sizeof book);
+    for(int i=0;i<used;i++)book[path[i]?path[i]:DONE].freq++;
+    nextNode=NODE;upperRoot=buildTree(1,HIGH);lowerRoot=-1;
+    nTape=0;fastROM=1;
+    for(int i=0;i<used;i++)putSymbol(path[i]?path[i]:DONE);
+    return 1;
+}
 static int phraseTapeMB(void){
     if(n<1000||n>MEM)return 0;
     int id[256]={0},width[WORDS]={0},alphabet=0;
@@ -668,14 +743,21 @@ static void readTree(int x,int output,int lower,int merge,int stop){
         if(third){mark(r);readTree(c[2],output,lower,merge,stop);}
         if(fourth){mark(b);readTree(c[3],output,lower,merge,stop);}
     }else if(x==DONE)jump(stop);
+    else if(lineTape&&x<=4)jump(runStart[(x-1)/2][(x-1)%2]);
     else if(wordMode){
+        if(lineTape)x-=4;
         if(x<1||x>wordCount)full("invalid dictionary reference");
         for(int i=0;i<wordLen[x];i++)phraseData[i].a=wordData[x][i];
         repeatedBytes(phraseData,0,wordLen[x]);jump(beginOp);
     }else if(phrasePlan>=RUNS){
         int y=runOf[x-1];
         if(y==HIGH){jump(pairLabel[lengthOf[x-1]]);return;}
+        if(fields&&y=='\n'){flag(FIRST);jump(beginOp);return;}
         while(y<MEM&&op(0,y)!=y)y+=256;
+        if(fields||sharedWrite){
+            if(y>=MEM)full("no fixed point");
+            w(P-1);add(DATA,y);w(CJ-1);add(REF,runLabel[1]);return;
+        }
         if(y<MEM)fixedWord(y);else outputByte(runOf[x-1]);
         jump(runLabel[lengthOf[x-1]]);
     }else if(fastROM&&!cyclesROM){
@@ -699,6 +781,7 @@ static void textCode(int startPC){
     int output=fresh(),lower=fresh(),merge=fresh(),stop=fresh();
     memset(refsOf,0,sizeof refsOf);
     if(wordMode)longest=pairLimit=0;
+    if(lineTape)for(int k=0;k<2;k++)for(int j=0;j<2;j++)runStart[k][j]=fresh();
     if(phrasePlan>=RUNS){
         for(int i=1;i<=longest;i++)runLabel[i]=fresh();
         for(int i=1;i<=pairLimit;i++)pairLabel[i]=fresh();
@@ -720,16 +803,38 @@ static void textCode(int startPC){
             outputByte(pairX);io(1);outputByte(pairY);io(1);
         }
         if(pairLimit)jump(beginOp);
-        for(int i=longest;i>0;i--){mark(runLabel[i]);io(1);}
+        if(fields){
+            int again=fresh(),space=fresh();
+            mark(runLabel[1]);w(CJ);w(P);io(1);
+            carryTrit(2,again,space);
+            mark(again);jump(beginOp);
+            mark(space);
+            int sep=fresh(),print=fresh();
+            w(gates[FIRST]-1);add(REF,sep);
+            literalA(10);jump(print);
+            mark(sep);flag(FIRST);literalA(' ');mark(print);io(1);
+        }else for(int i=longest;i>0;i--){
+            mark(runLabel[i]);
+            if(sharedWrite){w(CJ);w(P);}
+            io(1);
+        }
         jump(beginOp);
     }else if(fastROM&&!cyclesROM)textRules();else{mark(output);io(1);jump(beginOp);}
+    if(lineTape)for(int k=0;k<2;k++){
+        mark(runStart[k][1]);
+        for(int j=k?COPY_RUN:SKIP_RUN;j;j--){
+            if(j==1)mark(runStart[k][0]);
+            io(0);if(k)io(1);
+        }
+        jump(beginOp);
+    }
     mark(stop);
     /* Output normally toggles twice. Invert it once on entry to
        drain earlier replies silently. Reopen it at the separator. */
     if(sourceRow&&!secondCycles){
         int activate=fresh();
         if(columns>2)branch(1,beginOp);
-        branch(0,activate);w(STOP-1);mark(activate);w(OUTPUT);jump(beginOp);
+        branch(0,activate);w(STOP-1);mark(activate);w(OUTPUT);if(lineTape)w(INPUT);jump(beginOp);
     }else if(cyclesROM||has[JMP]){
         int restart=startPC;
         if(cyclesROM){
@@ -758,7 +863,8 @@ static void fourSymbols(void){
     static const int offsets[]={16137,18137,20137,22137,24137,23137,25000};
     int startPC=offsets[regs-5];
     int top=TOP-94*(regs-5);
-    static const int plans[][2]={{54000,48},{54112,56},{54042,64},{53884,72},{53948,53},{53948,47},{54112,90}};
+    static const int plans[][2]={{54000,48},{54112,56},{54042,64},{53884,72},{53948,53},{53948,47},{54112,90},
+                                 {54171,70},{54214,78}};
     if(printMode){
         top=plans[printPlan][0]-romMove+(packedNumbers?(golf?750:540):shortBook()?756:phrasePlan==PHRASES?500:phrasePlan==BIGRAMS?600:phrasePlan?1032:980*fastROM);
         startPC=top-3-nTape;
@@ -797,6 +903,7 @@ static void fourSymbols(void){
     int enabled=packedNumbers?46:cyclesROM?30+2*((bitsROM+1)/2):phrasePlan==PHRASES&&!shortBook()?36:fastROM?30:46;
     romTop=romWidth=1;
     while(fastROM&&startPC/(3*romTop)!=(startPC+nTape)/(3*romTop)){romTop*=3;romWidth++;}
+    if(fields)enabled=27;
     for(int i=0;i<enabled;i++){
         if(!mu||!gateFloor){
             int page=627-(46-enabled)/2-i/2;
@@ -804,14 +911,20 @@ static void fourSymbols(void){
                 /* Return gates can use the gaps on the pages of
                    the rotate, dispatch and selector ports. */
                 if(i==FIRST)w(BASE-4);
-                if((i>=2&&i<COUNT)||(i>=COUNT+18&&i<24)){gates[i]=0;continue;}
+                if((!fields&&i>=2&&i<COUNT)||(i>=COUNT+18&&i<24)){gates[i]=0;continue;}
                 int t=i<2?i:i<24?i-3:i-4;
-                int left=t-(enabled-8);
-                page=615+(enabled-30)/2-t/2;
+                if(fields&&i>=2&&i<COUNT){
+                    gates[i]=94*(601+(i==2))+60+4*(i!=3)-romMove;
+                    if(i==2)flag(i);
+                    continue;
+                }
+                int bank=fields?30:enabled,left=t-(bank-8);
+                page=615+(bank-30)/2-t/2;
                 if(left>=0)page=left==0?604:left==1?602:601;
                 int second=left<0?t%2:left!=2;
                 gates[i]=94*page+60+4*second-romMove;
-                if(shortBook()&&i>=COUNT+2*(romWidth-1)&&i<COUNT+18)continue;
+                if(sharedWrite&&i<2)continue;
+                if((shortBook()||sharedWrite)&&i>=COUNT+2*(romWidth-1)&&i<COUNT+18)continue;
                 if(i<COUNT||i>=COUNT+18||!((i-COUNT)%2))flag(i);
                 continue;
             }
@@ -877,7 +990,7 @@ static void fourSymbols(void){
         if(secondCycles){
             unsigned delta=-(unsigned)cyclesROM^-(unsigned)secondCycles;
             for(int i=0;i<bitsROM;i++)if(delta>>i&1)flag(24+i);
-        }else{flag(0);w(OUTPUT);}
+        }else{flag(0);w(OUTPUT);if(lineTape)w(INPUT);}
     }
     if(printMode){
         mark(beginOp);
@@ -958,6 +1071,7 @@ static void fourSymbols(void){
         unsigned char *save=image;image=muImage;
         writeTrits(startPC+3);image=save;
     }else if(!start())full("register stream loader full");
+    else if(sharedWrite)mbSize=gates[COUNT+1]+2;
 }
 
 /* Move the complete reader, tape and return gates in whole cipher
@@ -968,10 +1082,11 @@ static int compactReader(int limit){
     int boot=packedNumbers?(shortK?9200:tenK?10600:10000):fastROM?(cyclesROM?7700:6800)+(rules>6?(rules-6)*230:0):printMode==2?16500:10300;
     int wide=phrasePlan==PHRASES&&rules>24&&rules<38;
     if(phrasePlan==PHRASES)boot=shortBook()?14400:wide?11200:10200;
-    else if(phrasePlan==RUNS)boot=plainRuns?6200:mixedRuns?6575:6650;
+    else if(phrasePlan==RUNS)boot=fields?8020:plainRuns?6200:mixedRuns?6575:6650;
     else if(phrasePlan==BIGRAMS)boot=9450;
     else if(phrasePlan)boot=5990;
     if(secondCycles)boot=9300;
+    if(lineTape)boot=9000;
     if(!golf&&packedNumbers)boot=19000;
     volatile int space=(54000-data-boot)/94;
     if(!fastROM&&space>282)space=282;
@@ -981,17 +1096,27 @@ static int compactReader(int limit){
     volatile int count=phrasePlan==PHRASES?22:phrasePlan?36:priorRow?32:18;
     volatile int step=shortBook()||(phrasePlan==RUNS&&mixedRuns)?1:phrasePlan==PHRASES&&!wide?3:
              phrasePlan?2:packedNumbers||priorRow?1:fastROM?4:5;
+    /* A flat alphabet can share the jump and the output continuation.
+       With no input selector the last two gates are unused. Try to fit
+       the stream, decoder and gates entirely below the ninth-trit carry. */
+    enum { EDGE=(614*94+66-19683+93)/94 };
+    volatile int small=golf&&!sourceRow&&phrasePlan==RUNS&&!wordMode&&longest==1&&
+        (614-EDGE)*94+66<limit&&data+boot<=55246-EDGE*94;
+    volatile int layout=0;
     for(volatile int trial=0;trial<count*(1+stagger);trial++){
         int i=trial/(1+stagger),extra=stagger&&trial%2;
-        int periods=space-i*step-extra;
-        if(periods<1||59004-(periods+(phrasePlan?12:packedNumbers?11:8*fastROM))*94>=limit)break;
+        int periods=space-(fields?trial/6:i*step+extra);
+        if(small&&periods<=EDGE&&layout<2){
+            sharedWrite=1;periods=EDGE;printPlan=7+layout++;trial--;
+        }else{
+            if(periods<1||59004-(periods+(phrasePlan?12:packedNumbers?11:8*fastROM))*94>=limit)break;
+            printPlan=fields?trial%6:extra?6:phrasePlan?(periods+i*3)%6:packedNumbers||priorRow?periods%6:fastROM?(periods+i)%6:(i*5+1)%6;
+        }
         romMove=periods*94;romSearch=fastROM||i%3!=2;
-        SHIFT-=romMove;moveGates(romMove);
-        printPlan=extra?6:phrasePlan?(periods+i*3)%6:packedNumbers||priorRow?periods%6:fastROM?(periods+i)%6:(i*5+1)%6;resetMB();
-        retry=1;
+        SHIFT-=romMove;moveGates(romMove);resetMB();retry=1;
         volatile int ok=0;
         if(!setjmp(overflow)){fourSymbols();ok=1;}
-        moveGates(-romMove);SHIFT+=romMove;romMove=retry=0;
+        moveGates(-romMove);SHIFT+=romMove;romMove=retry=sharedWrite=0;
         if(ok&&mbSize<limit)return 1;
     }
     return 0;
@@ -999,6 +1124,18 @@ static int compactReader(int limit){
 static int dictionary(int limit){
     static unsigned char best[MEM];
     volatile int size=limit;
+    if(golf&&sourceRow&&n>=3000&&inputs->pos>=n){
+        phrasePlan=RUNS;lineTape=wordMode=retry=1;plainRuns=mixedRuns=0;
+        if(!setjmp(overflow)&&lineReplies()&&compactReader(size))
+            memcpy(best,image,size=mbSize);
+        lineTape=wordMode=fastROM=0;
+    }
+    if(golf&&sourceRow&&n>=3000){
+        fields=retry=1;phrasePlan=RUNS;fastROM=0;
+        if(!setjmp(overflow)&&runTape()&&compactReader(size))
+            memcpy(best,image,size=mbSize);
+        fields=0;
+    }
     for(phrasePlan=PAIRS;phrasePlan<=BIGRAMS;phrasePlan++){
         retry=1;fastROM=0;
         if(setjmp(overflow))continue;
@@ -1076,19 +1213,22 @@ static int packedReplies(int limit){
     src=orig;n=len;retry=sourceRow=fastROM=0;free(v);
     return ok;
 }
+static int bitmapChosen;
+static int bitmapReader(int limit){
+    needCmp=folding=pooled=splitText=0;
+    printMode=2;fastROM=packedNumbers=1;
+    int ok=compactReader(limit);
+    packedNumbers=fastROM=0;
+    return ok;
+}
 static void compareReader(int directIO){
-    if(mbSize<13000||J!=94*603+60||firstOpen)return;
+    if(bitmapChosen||mbSize<13000||J!=94*603+60||firstOpen)return;
     static unsigned char saved[MEM];
     volatile int bytes=mbSize;
     memcpy(saved,image,bytes);
     if(literalStream()&&!has[JMP]){
         needCmp=folding=pooled=splitText=0;
-        if(bytes>14000&&bitmap()){
-            printMode=2;fastROM=packedNumbers=1;
-            int better=compactReader(bytes);
-            packedNumbers=fastROM=0;
-            if(better)return;
-        }
+        if(bytes>14000&&bitmap()&&bitmapReader(bytes))return;
         printMode=numberTape()?2:1;
         retry=1;
         if(bytes>=32000&&!setjmp(overflow)){

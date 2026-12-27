@@ -20,10 +20,19 @@ static int workers(void){
 
 enum { MEM=59049,H=29524,F=59048,MAX=16384,MAXREG=60 };
 static int ro(int a) { return a/3+a%3*19683; }
-static int op(int a,int b){
+/* Both operations act independently on the two halves of a word.
+   Extend each five-trit entry from its four most significant trits. */
+static unsigned char low[243][243],subD[243][243];
+static void wordTables(void){
     static const int c[3][3]={{1,1,2},{0,0,2},{0,2,1}};
-    int s=0; for(int p=1;p<MEM;p*=3,a/=3,b/=3)s+=p*c[a%3][b%3];
-    return s;
+    low[0][0]=121;
+    for(int a=0;a<243;a++)for(int b=0;b<243;b++){
+        low[a][b]=3*(low[a/3][b/3]%81)+c[a%3][b%3];
+        subD[a][b]=3*subD[a/3][b/3]+(a%3+3-b%3)%3;
+    }
+}
+static int op(unsigned a,unsigned b){
+    return low[a%243][b%243]+243*low[a/243%243][b/243%243];
 }
 static const char *pathIn,*backend;
 static int line;
@@ -90,6 +99,8 @@ static int golf;
 static unsigned char *muImage;
 #include "rom.h"
 #include "synth.h"
+static int pricedNumbers;
+static int priceNumbers(int length);
 #include "direct.h"
 #include "unshackled.h"
 
@@ -187,25 +198,32 @@ static int trialMU(void){
     if(printMode)fourSymbols();else mbCode();
     return 1;
 }
-/* A chain of tests on a freshly read byte is a switch if every
-   arm only writes constants, stops, or returns to the read. */
-static int byteSwitch(void){
-    if(firstOpen||inputs||isHeap||nflags||extended||!entry[0]||
+/* The input port can dispatch a whole chain of tests, including
+   the back edge of a finite state machine implemented with flags. */
+static int byteSwitch(int flags){
+    if(firstOpen||(!flags&&(inputs||nflags))||isHeap||extended||!entry[0]||
        has[READ]!=1||src[0].op!=READ||has[BEQ]<12||n>512||
-       n!=1+has[BEQ]+has[OUT]+has[JMP]+has[HALT])return 0;
+       n!=1+has[BEQ]+has[OUT]+has[JMP]+has[HALT]+has[FLIP]+has[JBIT]+has[BUMP])return 0;
     int end=1+has[BEQ];
     if(end>=n)return 0;
     for(int i=1;i<end;i++){
         Ins u=src[i];
-        if(entry[i]||u.op!=BEQ||u.a!=src[0].a||pc[u.c]<end||
+        if(entry[i]||u.op!=BEQ||u.a!=src[0].a||(pc[u.c]<end&&(!flags||pc[u.c]))||
            (u.b!=F&&(unsigned)u.b>255))return 0;
     }
-    for(int i=end;i<n;i++)if(src[i].op==JMP&&pc[src[i].a])return 0;
+    if(flags){
+        /* Missing bytes have no table entry. Require a complete
+           contract through EOF before removing any intervals. */
+        int pos=inputs->pos;
+        for(int i=0;i<columns;i++)if(inputs->val[i]!=F)return 0;
+        for(InputRow *r=inputs;r;r=r->prev)if(r->pos!=pos--)return 0;
+        if(pos)return 0;
+    }else for(int i=end;i<n;i++)if(src[i].op==JMP&&pc[src[i].a])return 0;
     return end;
 }
 static void compareMU(void){
     if(priceFile||lookup||n>=MAX)return;
-    int dispatch=byteSwitch(),startup=muEndCode;
+    int dispatch=byteSwitch(0),startup=muEndCode;
     /* A gate permutation preserves the dynamic thread. Compare the
        executed loader only, excluding unreachable fill after its jump. */
     if(!golf&&!dispatch){
@@ -380,17 +398,90 @@ static int byteStream(void){
     }
     return hiTable>=loTable&&hiTable-loTable<144;
 }
+/* A literal executed at most once on each possible path need not
+   occupy reusable thread cells. Link at multiples of 94 so the same
+   encrypted instructions work in every candidate layout. */
+static unsigned char runs[MEM];
+static void singleRuns(void){
+    strands=runSize=0;
+    if(!pickSkip||n>FLAG_LIMIT||nflags>63||priceFile||has[OUT]<60)return;
+    unsigned char twice[FLAG_LIMIT]={0},seen[FLAG_LIMIT],out[MEM];
+    for(int j=0;j<columns;j++){
+        memset(seen,0,n);
+        if(traceInput(j,-1,out,2000000,seen)<0)return;
+        for(int i=0;i<n;i++)if(seen[i]>1)twice[i]=1;
+    }
+    for(int i=0;i<n;i++)if(src[i].op==OUT){
+        int first=i;
+        while(i+1<n&&src[i+1].op==OUT&&!entry[i+1])i++;
+        if(twice[first]||i-first<7||i+1>=n)continue;
+        int count=n,base=94+runSize;
+        if(base+TAIL_LAG>=LOW_END)break;
+        Ins *old=src;
+        Choice best={0};
+        initSpelling();
+        src+=first;n=i-first+2;
+        packing=10;frontier=1;prospect=7;padRuns=4;locked=base;linked=1;refine=1;launchA=0;
+        int lag=0;
+        for(int k=6;k<=16;k+=2){
+            int len=best.len,steps=best.steps;
+            overlap(&best,base+k,k,1,-base,64);
+            if(best.len!=len||steps!=best.steps)lag=k;
+        }
+        packing=frontier=prospect=padRuns=locked=0;
+        linked=refine=0;src=old;n=count;
+        if(!best.len)continue;
+        int back=src[i+1].op!=HALT;
+        memcpy(runs+runSize,image+base,best.len-base);
+        strand[strands++]=(Strand){first,i+1,runSize,best.len-95,back,lag};
+        runSize=best.len-94+back*188;
+    }
+}
+static int attachRuns(void){
+    if(!strands)return 1;
+    if(runBase<mbSize||runBase+runSize>LOW_END)return 0;
+    mbSize=runBase+runSize;
+    for(int i=0;i<strands;i++){
+        Strand *p=strand+i;
+        int start=runBase+p->offset,end=runBase+p->stop;
+        memcpy(image+start,runs+p->offset,end-start+1);
+        if(!p->back)continue;
+        /* Two j instructions take D through a bootstrap selector
+           to the nearest preceding block. Walk to the continuation
+           and resume dispatch with i. Reserve two periods per exit. */
+        int dest=addr[p->back],cost=189,at=0;
+        for(int k=end;k<end+p->lag+94;k++){
+            image[k]=code(k,'o');
+            int q=k-p->lag;
+            int slot=1+(q<start+p->lag-2?image[q]:Y[image[q]-33]);
+            if(slot<36||slot>97)continue;
+            int d=dest-mem[slot]-1;
+            if(d>=0&&d+k-end+2<cost){at=k;cost=d+k-end+2;}
+        }
+        if(cost>188)return 0;
+        image[at]=code(at,'j');image[at+1]=code(at+1,'j');
+        for(int k=at+2;k<end+cost;k++)image[k]=code(k,'o');
+        image[end+cost]=code(end+cost,'i');
+        if(i==strands-1)mbSize=end+cost+1;
+    }
+    for(int k=0;k<mbSize;k++)assert(valid(k,image[k]));
+    return 1;
+}
 /* A counter thread needs neither a heap nor selector ports. Link
    once to measure the code with inverted flags, then try the gates
    immediately above it. Keep the general linker as the fallback. */
-static int flagLayout(void){
+static int flagThread(void){
     if(!transduce&&(n<30||n>FLAG_LIMIT||!nflags||firstOpen||lookup||
        n!=has[OUT]+has[JMP]+has[HALT]+has[BUMP]+has[JBIT]+has[FLIP]+has[READ]+has[BEQ]))return 0;
-    pickSkip=pickFlags();
-    if((has[READ]||has[BEQ])&&!pickSkip)return 0;
+    pickSkip=pickFlags();singleRuns();
+    if((has[READ]||has[BEQ])&&!pickSkip){
+        if(!golf||!inputs||!(transduce=byteSwitch(1)))return 0;
+        ptrTest=loTable=hiTable=0;
+    }
     if(pickSkip)ptrTest=0;
     int j0=J;
     volatile int bytes=0;
+layoutFlags:
     tight=retry=compactGolf=fitFlags=1;
     flagPlan=0;resetMB();
     if(setjmp(overflow))goto done;
@@ -402,15 +493,31 @@ static int flagLayout(void){
     unsigned char best[MEM];
     /* Pure counters can reuse all five reserved gate slots and the
        extra page normally kept for the input dispatcher. */
-    volatile int reuse=golf&&!priceFile&&!pickSkip&&nflags>=5;
-    for(fitFlags=2;fitFlags<=3+reuse;fitFlags++){
+    volatile int reuse=golf&&!priceFile&&!pickSkip&&!transduce&&nflags>=5;
+    /* The tail needs no thread cells. Try the smaller gate bank
+       with a medium block size before laying out both full banks. */
+    volatile int quick=flagTail&&reuse;
+    for(volatile int pass=2-quick;pass<=3+reuse;pass++){
+        if(pass==2&&bytes)break;
+        fitFlags=pass==1?4:pass;
         if(fitFlags==3&&bytes&&!golf)break;
         volatile int densePlan=fitFlags>=3;
         int start=transduce?(hiTable-loTable+1)/(densePlan?8:12):0;
         volatile int limit=!densePlan?15:transduce&&size<400?68:36;
+        if(pass==1){
+            /* Price the compact bank relative to the first ordinary
+               placement without synthesizing its entire loader. */
+            int base=94*((1820+17*size)/94)+64;
+            int edge=94*((base+size+93)/94+pages+2)+62+4*!(peak%2);
+            start=(16*94+17*size-edge+size+94*(pages+8)+47)/94;
+            if(start<0)start=0;
+            limit=start+1;
+        }
+        if(strands&&size>=500)start=densePlan?6:1;
         for(flagPlan=start;flagPlan<limit;flagPlan++){
             int boot=(densePlan?1310:1820)+size*(17-!!pickSkip-densePlan)
                      +94*flagPlan*(2+(size>=500)-densePlan);
+            if(pass==1)boot=16*94+17*size;
             if(boot<2010)boot=2010+94*flagPlan;
             if(fitFlags==4&&bytes){
                 int near=bytes-size-94*(pages+8-flagPlan);
@@ -424,17 +531,34 @@ static int flagLayout(void){
             moveGates(J-j);resetMB();layoutState=1;
             if(setjmp(overflow))continue;
             mbCode();
+            if(!attachRuns())continue;
             if(!bytes||mbSize<bytes)memcpy(best,image,bytes=mbSize);
             break;
         }
     }
     if(bytes)memcpy(image,best,mbSize=bytes);
 done:
-    if(pickSkip){pickSkip=0;ptrTest=1;}
+    if(!bytes&&strands){strands=0;moveGates(J-j0);goto layoutFlags;}
+    if(pickSkip||transduce>1){pickSkip=0;transduce=sparsePage=0;ptrTest=1;}
     fitFlags=testBase=tight=compactGolf=twoMask=0;moveGates(J-j0);
     if(!bytes){resetMB();layoutState=1;return 0;}
-    /* A long repeated literal can favor the ordinary initializer.
-       Let it compete when both compact linkers apply. */
+    /* Leave the reusable thread once, then let the terminal writes
+       reuse their own encrypted instructions as operands. */
+    if(flagTail){
+        Ins *old=src;
+        Choice best={0};
+        initSpelling();
+        src+=flagTail;n-=flagTail;
+        packing=6;frontier=1;prospect=6;padRuns=4;locked=bytes;launchA=0;
+        overlap(&best,bytes+TAIL_LAG,TAIL_LAG,1,-bytes,48);
+        packing=frontier=prospect=padRuns=locked=0;
+        src=old;n+=flagTail;
+        mbSize=best.len;
+        if(!mbSize){resetMB();layoutState=1;}
+        return mbSize!=0;
+    }
+    if(strands){strands=0;return 1;}
+    /* Let the ordinary initializer compete on repeated literals. */
     if(n<256&&has[OUT]>n/2){
         unsigned char previous[MEM];
         memcpy(previous,image,bytes);
@@ -447,6 +571,38 @@ done:
         memcpy(image,previous,mbSize=bytes);
     }
     return 1;
+}
+/* Short replies can compile to a handful of reads and writes.
+   Reserve the early loop layout for large, distinct expansions. */
+static int largeCounter(void){
+    int literals=inputs->pos==1&&has[OUT]>=60;
+    if(nflags<8||(nflags<15&&!literals)||(!golf&&!literals))return 0;
+    if(golf&&inputs->pos==1&&nflags>=16)return 1;
+    if(columns<2||columns>3)return 0;
+    unsigned char reply[3][MEM];
+    int size[3],total=0;
+    for(int i=0;i<columns;i++){
+        size[i]=simulate(i,-1,reply[i],2000000);
+        if(size[i]<0)return 0;
+        for(int j=0;j<i;j++)
+            if(size[i]==size[j]&&!memcmp(reply[i],reply[j],size[i]))return 0;
+        total+=size[i];
+    }
+    return total>=3900;
+}
+static int flagLayout(void){
+    if(golf&&!exactCounts&&!transduce&&!has[READ]&&nflags&&n>=48&&n<FLAG_LIMIT&&
+       src[n-1].op==HALT&&!entry[n-1]){
+        int p=n-1;
+        while(p>0&&src[p-1].op==OUT){if(entry[--p])break;}
+        if(p&&n-p>=48){
+            flagTail=p;
+            int ok=flagThread();
+            flagTail=0;
+            if(ok)return 1;
+        }
+    }
+    return flagThread();
 }
 /* Only retry capacity failures. A parser or verifier error is final. */
 static void compile(int target){
@@ -722,6 +878,13 @@ static void compareNumbers(void){
         fastROM=packedNumbers=0;
     }
 }
+/* A successful direct layout is the upper bound. Only a strictly
+   smaller counter needs storage, and a tied literal still wins. */
+static int priceNumbers(int length){
+    muImage=NULL;mc=length;
+    compareNumbers();
+    return mc;
+}
 #include "schedule.h"
 int main(int argc,char **argv){
     char prefix[2048],file[2100];
@@ -743,6 +906,7 @@ int main(int argc,char **argv){
     }
     if(!pathIn){fputs("usage: chasm [-golf[=weights]] [-t both|all|dis|mb|mu] [-o output-prefix] source.chasm\n",stderr);return 1;}
     readPrices();
+    if(exactCounts&&(wantD||wantU))error("glyph counts require -t mb");
     if(scheduleCost&&(wantD||wantM==wantU))error("scheduling requires -t mb or -t mu");
     if(!base)base=pathIn;
     if(!*base||strlen(base)>=sizeof prefix)error("invalid output prefix");
@@ -751,13 +915,14 @@ int main(int argc,char **argv){
     if(base==pathIn&&suffix&&suffix!=prefix&&suffix[-1]!='/'&&!strcmp(suffix,".chasm"))*suffix=0;
     FILE *f=fopen(pathIn,"r");
     if(!f){perror(pathIn);return 1;}
-    parse(f);
+    wordTables();parse(f);
     for(int m=0;m<3;m++){
         if(!(m==2?wantU:m?wantM:wantD))continue;
         snprintf(file,sizeof file,"%s.%s",prefix,m==2?"mu":m?"mb":"dis");
         if(!strcmp(file,pathIn))error("output would overwrite source");
         if(priceFile&&!strcmp(file,priceFile))error("output would overwrite weights");
     }
+    if(exactCounts)priceFile=NULL;
     if(ferror(f)||fclose(f))error("cannot read source");
     if(wantM&&mathUsed)findMasks();
     int packedKey=wantU&&keyLayout();
@@ -800,9 +965,12 @@ int main(int argc,char **argv){
         /* Keep large scalarized streams eligible for counted loops. */
         if(scheduleCost||direct(2)){
             if(scheduleCost)scheduled();
-            muImage=malloc(mbSize);
-            if(!muImage)error("no memory");
-            memcpy(muImage,image,mc=mbSize);
+            if(!pricedNumbers||mbSize<=pricedNumbers){
+                if(pricedNumbers)free(muImage);
+                muImage=malloc(mbSize);
+                if(!muImage)error("no memory");
+                memcpy(muImage,image,mc=mbSize);
+            }
         }else if((!promoted||n<MAX)&&linearIO())muStart();
         else if(packedKey){
             rowMode=nb=1;muStart();rowMode=nb=0;
@@ -812,16 +980,19 @@ int main(int argc,char **argv){
             compile(2);
             free(glyphs);glyphs=NULL;glyphMode=0;
         }
-        compareNumbers();
+        if(!pricedNumbers)compareNumbers();
         finishFilter(muImage,&mc);
         mu=0;gateCount=NG;resetMB();
     }
-    if(scheduleCost&&wantM)scheduled();else if(wantM){
+    if(exactCounts){
+        /* Closed flag threads do not read the generated memory tail. */
+        backend="Malbolge";
+        if(has[READ]||!flagLayout())error("glyph counts require a closed flag thread");
+        completeCounts();
+    }else if(scheduleCost&&wantM)scheduled();else if(wantM){
         backend="Malbolge";
         memset(mem,0,sizeof mem);memset(image,0,MEM);
-        /* A single selector can drive a wide counter. Link the loop
-           before expanding its arms into thousands of literals. */
-        int counter=golf&&!priceFile&&inputs&&inputs->pos==1&&has[READ]&&nflags>=16&&flagLayout();
+        int counter=!priceFile&&inputs&&has[READ]&&largeCounter()&&flagLayout();
         int ready=counter||direct(1);
         if(!ready)compile(1);
         finishFilter(image,&mbSize);
@@ -839,7 +1010,7 @@ int main(int argc,char **argv){
                 if(transduce){transduce=0;n=len;src[0]=first;classify();}
             }
         }
-        if(golf&&!priceFile&&!packedLimit)compareReader(ready||inputs!=NULL);
+        if(golf&&!priceFile&&!packedLimit&&!pricedReplies)compareReader(ready||inputs!=NULL);
     }
     if(wantD){
         snprintf(file,sizeof file,"%s.dis",prefix);
