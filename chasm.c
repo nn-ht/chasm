@@ -886,6 +886,7 @@ static int priceNumbers(int length){
     return mc;
 }
 #include "schedule.h"
+#include "tail.h"
 int main(int argc,char **argv){
     char prefix[2048],file[2100];
     const char *base=NULL;
@@ -953,6 +954,7 @@ int main(int argc,char **argv){
         }
         finishFilter(image,&disSize);
         if(golf&&!priceFile&&disSize>=2&&image[disSize-1]=='_')traceDis(image,disSize,1);
+        if(golf&&!priceFile)shortenTail(0,image,&disSize);
         memcpy(disImage,image,disSize);
     }
     /* Dis keeps its faster register path while it fits. */
@@ -982,6 +984,7 @@ int main(int argc,char **argv){
         }
         if(!pricedNumbers)compareNumbers();
         finishFilter(muImage,&mc);
+        if(golf&&!priceFile)shortenTail(2,muImage,&mc);
         mu=0;gateCount=NG;resetMB();
     }
     if(exactCounts){
@@ -1011,6 +1014,7 @@ int main(int argc,char **argv){
             }
         }
         if(golf&&!priceFile&&!packedLimit&&!pricedReplies)compareReader(ready||inputs!=NULL);
+        if(golf&&!priceFile)shortenTail(1,image,&mbSize);
     }
     if(wantD){
         snprintf(file,sizeof file,"%s.dis",prefix);

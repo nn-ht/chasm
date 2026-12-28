@@ -3,7 +3,7 @@ CFLAGS ?= -O3 -std=c99 -Wall -Wextra -Wpedantic
 ifndef OPENMP
 OPENMP := $(shell echo 'int main(void){return 0;}' | $(CC) -x c -fopenmp - -o /dev/null 2>/dev/null && echo -fopenmp)
 endif
-HEADERS = schedule.h front.h eq.h loops.h rom.h direct.h golf.h reservoir.h cases.h dis.h malbolge.h large.h inflate.h control.h synth.h unshackled.h alu.h cipher.h
+HEADERS = schedule.h tail.h front.h eq.h loops.h rom.h direct.h golf.h reservoir.h cases.h dis.h malbolge.h large.h inflate.h control.h synth.h unshackled.h alu.h cipher.h
 
 chasm: chasm.c $(HEADERS)
 	$(CC) $(CFLAGS) $(OPENMP) chasm.c -o $@

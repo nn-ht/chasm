@@ -28,6 +28,8 @@ The default and `-t both` write `.dis` and `.mb` files. Use `-t all` for all thr
 
 The default favors fewer executed instructions. Plain `-golf` ranks complete candidates by source bytes, including data, initialization and padding. A smaller file can win even if it runs much longer. Only `-golf=weights.txt` changes the scoring rule. The searches have finite depth and width. A result is the best found among the layouts tried, with no claim of global minimality.
 
+For fixed output with empty input, plain `-golf` can keep the start of a straight-line program and search for a shorter ending. Malbolge initializes the rest of memory from the last two instructions. Fixing the length and those instructions lets the search use that memory as data. Dis starts unused cells at zero. Unshackled uses only rotations and addresses that work across widths. The assembler replays each candidate and checks the full output and halt before accepting a shorter file.
+
 ```sh
 ./chasm -t all -o fast examples/counter.chasm
 ./chasm -golf -t all -o small examples/counter.chasm

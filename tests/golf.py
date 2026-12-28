@@ -628,8 +628,25 @@ halt
                      for i in range(1, 101))
     source.write_text('read x eof eof\n' + ''.join(f'out {ord(c)}\n' for c in data) + 'halt\n')
     sp.run([*cc, '-golf', '-t', 'mb', source], check=True, capture_output=True)
-    assert run(prefix, 'mb', b'', data.encode()) <= 1712
-    assert prefix.with_suffix('.mb').stat().st_size <= 1810
+    assert run(prefix, 'mb', b'', data.encode()) <= 1616
+    assert prefix.with_suffix('.mb').stat().st_size <= 1714
+    # The same suffix search works with Dis zero fill and the
+    # width-independent subset of Unshackled rotations.
+    def happy(x):
+        while x not in (1, 4):
+            x = sum(int(d)**2 for d in str(x))
+        return x == 1
+
+    sequences = [
+        ('dis', [i for i in range(1, 51) if bin(i).count('1') in (2, 3, 5)], 541, 447),
+        ('mu', [i for i in range(1, 194) if happy(i)], 587, 489),
+    ]
+    for mode, numbers, size, steps in sequences:
+        data = '\n'.join(map(str, numbers))
+        source.write_text('read x eof eof\n' + ''.join(f'out {ord(c)}\n' for c in data) + 'halt\n')
+        sp.run([*cc, '-golf', '-t', mode, source], check=True, capture_output=True)
+        assert run(prefix, mode, b'', data.encode()) <= steps
+        assert prefix.with_suffix('.' + mode).stat().st_size <= size
     print('passed performance and golf selection')
 
 
