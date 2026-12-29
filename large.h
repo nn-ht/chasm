@@ -28,15 +28,17 @@ static void share(int lo){
     }
     call(alias[h]);
 }
+enum { VS=MEM+2187, VB=MEM+28431, VE=MEM+30618 };
+static int vend,dlayout;
 static void farWord(int x){
-    assert(pos%MEM||x==EMPTY);
-    if(pos-FAR>=farCap){
+    assert(vm||pos%MEM||x==EMPTY);
+    if(pos-(dlayout?dlayout:vm?VS:FAR)>=farCap){
         if(farCap>=512*MEM)error("Unshackled page index overflow");
         farCap=farCap?2*farCap:MEM;
         thread=realloc(thread,(size_t)farCap*sizeof *thread);
         if(!thread)error("out of memory");
     }
-    thread[pos++-FAR]=x;
+    thread[pos++-(dlayout?dlayout:vm?VS:FAR)]=x;
 }
 /* Call k sets the corresponding binary digits. Its landing site
    hosts the tests below its lowest set bit. A taken branch clears
@@ -47,16 +49,25 @@ static void linkLarge(void){
     for(int i=1;i<=id;i++)if(fn[i].calls){
         level(i);fn[i].leaf=where+end+1;end+=fn[i].calls;
     }
-    pos=BASE;
-    for(int j=0;j<prologue;j++)emit(more[j].x);
-    emit(J);emit(J-1);emit(FAR);
-    block(BASE,pos);
-    pos=FAR+1;
+    if(!dlayout){
+        pos=BASE;vend=0;
+        for(int j=0;j<prologue;j++)emit(more[j].x);
+        emit(J);emit(J-1);emit(vm?VS:FAR);
+        block(BASE,pos);
+    }
+    int base=dlayout?dlayout:vm?VS:FAR;pos=base+1;
     for(int j=prologue;j<ni;j++){
         int x=more[j].x;
+        /* Leave the runtime selectors in the middle of the
+           repeating-one address space intact. Never split a port. */
+        if(vm&&!dlayout&&!vend&&pos>=VB-3){free(where);full("native page split failed");}
+        if(vm&&!dlayout&&pos>VB-150&&pos<VB&&more[j].kind==LAB){
+            farWord(J);farWord(J-1);farWord(VE);
+            vend=pos;while(pos<=VE)farWord(EMPTY);
+        }
         switch(more[j].kind){
         case CUT:
-            if(pos%MEM>MEM-2048){
+            if(!vm&&pos%MEM>MEM-2048){
                 int next=(pos/MEM+1)*MEM+1;
                 farWord(J);farWord(J-1);farWord(next-1);
                 while(pos<next)farWord(EMPTY);
@@ -90,9 +101,19 @@ static void linkLarge(void){
         }
         }
     }
-    for(int j=1;j<pos-FAR;j++)if(thread[j]<0){
+    for(int j=1;j<pos-base;j++)if(thread[j]<0){
         assert(where[-thread[j]]);thread[j]=where[-thread[j]]-1;
     }
     memcpy(addr,where,(id+1)*sizeof *addr);
+    if(vm&&!dlayout){
+        if(peak>=VBIT||pos>=FAR-2||(!vend&&pos>VB)){
+            free(where);full("native handler page full");
+        }
+        for(int i=0;i<vlen;i++){
+            int b=i<256?i:i==727?10:i==728?256:257;
+            int dest=i<VTABLE?where[va[b]]:where[vop[vcode[i]]];
+            vcode[i]=(dest?dest:STOP)-1;
+        }
+    }
     free(where);
 }

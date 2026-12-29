@@ -858,6 +858,7 @@ static void carryTrit(int g,int mask,int next){
     w(gates[g+1]-1);add(REF,mask);
     w(gates[g]-1);add(REF,next);flag(g+1);
 }
+#include "token.h"
 #include "large.h"
 static int start(void);
 static int recordWay[4],linear,paired;
@@ -909,7 +910,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
     int recycle=has[POP]&&!sites&&!(larger&&drain);
     int cache=has[PUSH]&&recycle&&!tight;
     static int widths[MEM];
-    int *width=extended?allocate(n,sizeof *width):widths;
+    int *width=extended&&!vm?allocate(n,sizeof *width):widths;
     linear=records==LOOPS||records==STREAM||(fourWay&&records==2&&(ioStream()||earlyExit));
     if(records==STREAM&&isHeap&&!sites)full("stream needs static slots");
     /* The three extra gates and unpacking code pay for themselves
@@ -918,7 +919,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
     firstBit=fitFlags==4||(fitFlags&&strands)?0:records==LOOPS?FLAGS:linear?COUNT+18:isHeap&&!sites?FLAGS+cache:COUNT;
     peak=firstReturn=firstBit+nflags;
     if(firstReturn>(extended?EXT:gateCount))full("too many Malbolge flags");
-    needCmp=has[BEQ]!=0&&!pickSkip&&transduce<2;
+    needCmp=(has[BEQ]||(vm&&(has[READ]||has[SAME])))&&!pickSkip&&transduce<2;
     needPorts=stage||isHeap||has[CAR]||has[CDR]||has[SETLEFT]||has[SETRIGHT];
     probe=needPorts?3:4;
     if(!testBase)ASW=94*318+(needPorts?64:60);
@@ -966,7 +967,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
     }
     /* The packed dictionary addresses successors by row. No
        private label is needed for each source instruction. */
-    int labels0[MAX],*label=extended?allocate(n,sizeof *label):labels0;
+    int labels0[MAX],*label=extended&&!vm?allocate(n,sizeof *label):labels0;
     if(extended)for(int i=NG;i<EXT;i++)gates[i]=94*(236+(i-NG)/2)+60+4*(i%2);
     if(records!=2)for(int i=0;i<n;i++)label[i]=local();
 
@@ -1014,6 +1015,10 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
         if((!records||tight)&&i>=firstBit&&i<firstReturn)continue;
         w(i==FIRST?BASE-4:gates[i]);
     }
+    /* Reserve cleared flags after the user and heap flags. */
+    int bands=mu&&extended&&isHeap&&!sites&&firstReturn+10<=EXT;
+    int bandBase=firstReturn;
+    if(bands)peak=firstReturn+=10;
     prologue=ni;
     if(records)for(int j=54;j<=(records==LOOPS?65:68+3*paired);j++)flag(j);
     if(firstOpen&&!mu){
@@ -1035,7 +1040,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
     /* The wide linker can call a closed loop as one procedure.
        Exclude one-shot operands and comparisons fused across labels. */
     int *lastOp=NULL,*which=NULL,group[64]={0},body=0,loOp=0,hiOp=0,firstLab=0,afterLab=0;
-    if(extended&&n>=1024&&has[JMP]>=32&&!firstOpen&&!has[OUT]&&!has[PENDING]){
+    if(extended&&!vm&&n>=1024&&has[JMP]>=32&&!firstOpen&&!has[OUT]&&!has[PENDING]){
         lastOp=allocate(n,3*sizeof *lastOp);which=lastOp+n;
         for(int i=0;i<n;i++){
             int k=i;
@@ -1162,7 +1167,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
         }
         if(frequent>=0)send=fresh();
     }
-    for(int i=transduce>1?transduce:pickSkip;transduce!=1&&i<n;i++){
+    if(vm)vbuild();else for(int i=transduce>1?transduce:pickSkip;transduce!=1&&i<n;i++){
         if(lastOp&&!body&&which[i]>=0){
             int *r=&group[which[i]];
             cut();mark(label[i]);
@@ -1478,20 +1483,43 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
         mark(next);
     }
     if(mu){
-        /* Each 19,683-slot page has a single high 2. A rotation
-           of 2 places it at W-1. The next three pages shift that
-           marker down. Visiting the first forces W to grow before
-           another group can be requested. */
+        /* In a fixed-width interpreter a single rotating high 2
+           repeats after four pages. Use seven different patterns,
+           each with a 2 in the units trit and a 0 next to it.
+           The initial rotations move every nonzero digit above
+           the ten address trits. The next two visits just shift
+           the pattern. All 21 page markers differ at width 18 and start
+           above the 20 MB source.
+           A growing width still introduces fresh high positions. */
         int spin=fresh();
         for(int i=COUNT+18;i<COUNT+20;i++){
             int carry=fresh();
-            branch(i,carry);flag(i);jump(spin);mark(carry);
+            branch(i,carry);flag(i);
+            if(bands&&i==COUNT+19)flag(COUNT+18);
+            jump(spin);mark(carry);
         }
-        clearreg(ROTOR);muLiteral(op(2,H),1);crazy(ROTOR);
+        clearreg(ROTOR);
+        if(bands){
+            /* Skip ternary 2202, which selects code page two. */
+            for(int j=0;j<7;j++){
+                int next=fresh(),seed=2,skip=0,pattern=j+(j>=3);
+                if(j<6)branch(bandBase+j,next);
+                if(j<6)flag(bandBase+j);
+                else for(int k=0;k<6;k++)flag(bandBase+k);
+                for(int k=0,p=18;k<3;k++,p*=3)
+                    if(pattern>>k&1){seed+=p;skip=k+2;}
+                muLiteral(op(seed,H),1);crazy(ROTOR);
+                for(int k=0;k<skip;k++)flag(bandBase+6+k);
+                jump(spin);
+                if(j<6){mark(next);flag(bandBase+j);}
+            }
+        }else{muLiteral(op(2,H),1);crazy(ROTOR);}
         mark(spin);
         clearreg(INV);clearreg(HEAP);
         flag(REVERSE);jump(rotor);
-        mark(rotated);w(T);w(P);crazy(INV);crazy(HEAP);
+        mark(rotated);w(T);w(P);
+        if(bands)for(int k=0;k<4;k++)branch(bandBase+6+k,spin);
+        crazy(INV);crazy(HEAP);
         /* Offset the page by one so that U+3 and U+24 reach the
            two return glyphs of the repeating six-cell fill. */
         power(H);fixedWord(2);fixedWord(MEM+F-2);crazy(HEAP);
@@ -1676,7 +1704,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
        scalar programs without an explicit pointer operation. */
     if(needPorts&&!reg[U])pcell(U);
     int pointer=0,input=0;
-    for(int i=3;i<128;i++)if(reg[i]&&(!records||i!=PCREG)){
+    for(int i=3;i<128;i++)if(reg[i]&&(!vm||i!=VPC)&&(!records||i!=PCREG)){
         cut();int lab=fresh();
         if(i==U)pointer=lab;
         if(i==10)input=lab;
@@ -1694,7 +1722,7 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
     if(records==LOOPS||mergePairs)pairCalls();
     if(pointer)pinned[reg[U]]=1;
     if(input)pinned[reg[10]]=1;
-    if(extended){free(width);free(label);}
+    if(extended&&!vm){free(width);free(label);}
     /* Preserve the unlinked native operations. Changes to gate sharing
        or block boundaries move absolute operands as well as return
        addresses. Relink from this state for every attempt. */
@@ -1788,6 +1816,8 @@ static int mbAttempt(int tail,const int *loops,int repeated,int drain){
             for(int i=lo;i<pickEnd-1;i++)if(!mem[i])mem[i]=EMPTY;
             block(lo,pickEnd-1);
         }
+        if(vm){cell(VG-3,code(VG-3,'o'));cell(VG,code(VG,'j'));cell(VG+4,code(VG+4,'j'));
+            cell(VG+5,code(VG+5,'i'));pad(VG-2,VG+4);block(VG-3,VG+6);}
         gate(J,'j');gate(CJ,'j');gate(P,'p');gate(R,'*');gate(INPUT,'/');gate(OUTPUT,'<');
         if(mu&&isHeap&&!sites){
             cell(T-3,code(T-3,'o'));pad(T-2,T);
@@ -1886,7 +1916,7 @@ static void mbCode(void){
 
     farID=MAX;
     if(!extended&&n>=(records==2?MEM:MAX))full("native thread exceeds the linker buffer");
-    int loops0[MEM]={0},*loops=extended?allocate((size_t)n+1,sizeof *loops):loops0;
+    int loops0[MEM]={0},*loops=extended&&!vm?allocate((size_t)n+1,sizeof *loops):loops0;
     for(int i=0;i<n;i++){
         int l=target(src[i]);
         if(l&&pc[l]<=i){loops[pc[l]]++;loops[i+1]--;}
@@ -1915,7 +1945,8 @@ static void mbCode(void){
         if(mbAttempt(tail,loops,repeated,firstPop>lastAlloc)){
             if(!mu&&repeated)heapGolf(tail,loops,firstPop>lastAlloc);
             if(extended){
-                free(loops);free(more);free(thread);
+                if(!vm)free(loops);
+                free(more);free(thread);
                 more=NULL;space=farCap=extended=0;thread=NULL;
             }
             return;

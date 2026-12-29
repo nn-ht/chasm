@@ -104,6 +104,7 @@ static void routeSeed(int pass){
     early=pass;
 }
 static void muAt(int q,int o){
+    if(closingMU==2&&md>30&&md>q){muWalk(129);muJump(1);}
     if(early){
         assert(md>0&&md<=97&&q<=97);
         if(early==3&&md>q){
@@ -135,7 +136,7 @@ static void muAt(int q,int o){
         muWalk(q);muByte(o);muWalk(MEM+muEnd);muJump(62);muWalk(extended?62:64);muJump(1);
         return;
     }
-    if(q>129){
+    if(q>129||(vm&&q==129)){
         touches++;
         muAt(29,'j');md=muBase;
         muWalk(q);muByte(o);
@@ -145,7 +146,7 @@ static void muAt(int q,int o){
     }
     /* Install the selector table in ascending order. A zero
        above the cursor is still available to return to the masks. */
-    if(closingMU&&md>q){
+    if(closingMU==1&&md>q){
         if(md<=30){muWalk(30);muJump(1);}
         else if(md>44&&md<=96){
             int stride=muGap||speedFit?muStride:4;
@@ -283,7 +284,25 @@ static void glyphSearch(void){
 }
 static int cachedPage=-1,usePrice;
 static int pageMask(int bit){return bit==1?43:31+bit+(bit>=8);}
+enum { WIDE=4*MEM, WM=9*MEM, DPOST=355200 };
 static void muSet(int q,int v){
+    if(vm&&v>=WIDE){
+        int bits=(v-WIDE)/MEM;
+        int one=bits!=10&&bits!=12;
+        const char *path=bits==8?"231":bits==17?"23":bits==2?"21":bits==6?"31":
+            bits==15?"312":bits==11?"2":bits==10?"3":bits==12?"2":bits==14?"2":bits==16?"3":NULL;
+        /* 01,10 from zeros. 21,12 from ones. */
+        if(!path)full("unsupported cursor prefix");
+        int x=v%MEM;
+        for(int i=0;path[i];i++)x=op(F,x);
+        muSet(q,x+(one?MEM:0));
+        for(;*path;path++){
+            if(*path=='1')muPower(nm-1);
+            else {muPower(1);muAt(*path=='2'?33:31,'p');}
+            muAt(q,'p');
+        }
+        return;
+    }
     if(v>=FAR){
         /* Mask trits are 2 at one high position and throughout the
            low ten places. A second 2 cancels the low permutation. */
@@ -365,7 +384,7 @@ static void muZero(int q){
     muSet(q,0);
 }
 static void muSeed(void){
-    for(int i=0;i<MEM;i++)muByte('o');
+    for(int i=0;i<(vm?WM:MEM);i++)muByte('o');
     mc=99;md=1;
     muImage[0]=code(0,'i');
     muImage[35]=82;muImage[36]=81;muImage[37]=80;
@@ -388,6 +407,13 @@ static void muSeed(void){
     muMask(37,H+MEM+40);muMask(40,2);muMask(41,H+MEM+1);
     muPaths(&standard,MEM+H,0);
 
+    if(vm){
+        /* Visit an address with a high rotated trit before the
+           12-trit seed. The repeating-one address has residue five
+           in the tail, so 61 returns through the zero at 62. */
+        muSet(62,0);muSet(56,20);muAt(56,'*');muPower(0);muAt(56,'p');
+        muAt(56,'j');muJump(62);muJump(1);
+    }
     /* Offset the marker by six turns, or five for a smaller bank.
        When its 2 returns to trit two the other rotor holds 2*3^9
        or 2*3^8, independently of the initial rotation width.
@@ -409,7 +435,7 @@ static void muSeed(void){
     muFresh(81,41);muFresh(84,43);
     int data[]={64,58,-1,59,58,H+MEM+9,59,80,-1,18,-1,64,63,50,-1,-1};
     for(int i=0;i<16;i++)if(data[i]>=0)muFresh(i+42,data[i]);
-    int shift=(text||rowMode||lowMU)?5:6;
+    int shift=vm?8:(text||rowMode||lowMU)?5:6;
     for(int i=0;i<shift;i++)muAt(47,'*');
     muAt(42,'i');
     seedStart=mc;
@@ -417,6 +443,15 @@ static void muSeed(void){
     assert(mc<2*top);
     /* Move whole writes into the gap after the actual bootstrap. */
     muGap=!rowMode&&!lowMU&&nb&&golf&&!priceFile?mc+2:0;
+    if(vm){
+        mc=6*MEM+1;md=45;
+        for(int q=31;q<=33;q+=2){
+            muSet(q,MEM+H);
+            muPower(1);muAt(44,'p');muAt(q,'p');muPower(1);muAt(q,'p');muAt(44,'*');
+        }
+        muAt(44,'i');
+        if(mc>DPOST)full("wide seed too long");
+    }
     mc=2*top+1;md=45;
     if(shortSeed)routeSeed(2);
     if(text)while(top>243){muAt(44,'*');top/=3;}
@@ -477,14 +512,21 @@ static void muSeed(void){
         if(lowMU)return;
         if(mc>=BASE-150)full("no room for marker");
     }else if(muGap)for(;q<=96&&mc+300<BASE;q+=muStride)muZero(q);
-    muAt(muGap?27:25,'i');
+    if(vm){
+        for(int q=31;q<=33;q+=2){
+            muPower(0);muAt(q,'p');
+            muPower(last+1);muAt(q,'p');muPower(1);muAt(q,'p');
+        }
+        muSet(27,WIDE+WM-1);
+    }
+    muAt(muGap||vm?27:25,'i');
     assert(mc<(muGap?BASE:49000)-3);
     seedEnd=mc;
     if(trainingMU&&gateFloor&&!printMode)for(int i=0;i<NG+3;i++){
         int v=orderMU[i];
         if(v<=seedStart+1||(v>39365&&v<=seedEnd+1))full("return near marker");
     }
-    mc=MEM;md=muGap?28:26;
+    mc=vm?WM:MEM;md=muGap||vm?28:26;
     if(muGap)for(;q<=96;q+=muStride)muZero(q);
 }
 /* Straight-line byte programs need no linked return gates. Use
@@ -1125,10 +1167,12 @@ static void muPages(void){
     int x=43;while(!valid(53000,x))x++;muImage[53000]=x;
     muSet(29,52999);muAt(29,'j');muJump(x+1);
     muWalk((md+3)/4*4);muJump(1);
-    for(int i=0;i<10;i++){
+    /* Two adjacent high 2s distinguish the code base from every
+       rotating heap pattern, even on a fixed-width machine. */
+    for(int i=0;i==0||(i<10&&(1<<(i-1))<=(pos-1-FAR)/MEM);i++){
         int q=pageMask(i);
-        muSet(q,2);
-        for(int j=0;j<=i;j++)muAt(q,'*');
+        muSet(q,i==0?8:2);
+        for(int j=0;j<=i+1;j++)muAt(q,'*');
         muPower(0);muAt(q,'p');muPower(nm-2);muAt(q,'p');
     }
     /* The six fill positions have just four distinct initial words.
@@ -1363,12 +1407,13 @@ static void saveExit(int q,int target){
 static void copyExit(int q,int from){
     muSet(q,MEM+H);muAt(from,'p');muAt(from+1,'p');muAt(q,'p');
 }
+#include "foldmu.h"
 static int muStart(void){
     int bridge=extended?42:27,reset=extended?44:30;
     recordMU=0;memset(samplesMU,0,sizeof samplesMU);
     slideMU=nb&&golf&&!priceFile&&!extended&&!lookup&&!rowMode&&(needPorts||ptrTest||records==ROM);
     shortSeed=slideMU||transduce||(!golf&&nb&&!extended&&!lookup&&!rowMode&&!priceFile);early=0;
-    muSeed();
+    muSeed();if(vm)dpack();
     /* Scalar threads use only tritwise operations above the byte.
        Drop one duplicate sign trit from all masks and constants.
        Every address, including the comparison page, fits below 2*3^8. */
@@ -1491,7 +1536,7 @@ static int muStart(void){
         muAt(reset,'j');md=1;
         muRoom=MEM+end-muGap-25;muMid=muSplit=mc;
     }
-    if(extended)muPages();
+    if(extended&&!vm)muPages();
     /* Use the same native thread and ports. One low pointer serves
        every block in turn. Its final glyph returns D to the masks. */
     if(has[IN]){
@@ -1536,6 +1581,7 @@ static int muStart(void){
     }
     if(trained||more){nm=baseMasks;muPaths(&standard,MEM+H,0);}
     if(more)muSet(39,0); /* Restore the exit writer's return. */
+    int dendcode=vm?dpost():0;
     muShort=0;muSet(2,BASE-1);
     muImage[BASE-3]=code(BASE-3,'i');
     if(records==ROM){
@@ -1602,12 +1648,14 @@ static int muStart(void){
         muReset=0;closingMU=1;muLoc[0]=44;muSet(1,code(1,'v'));
     }else if(slideMU){muLoc[0]=44;muSet(1,code(1,'i'));}
     closingMU=0;muAt(2,'j');md=BASE;muByte('i');muEndCode=mc;
+    if(vm){if(mc>=DSECOND-4)full("exit code does not fit");mc=dendcode;}
     if(extended||isHeap||has[IN]){
         /* The six fill residues for the 39,61 seed are
            ...1-1, 61, ...1+29, 31, ...1+29, 61. */
         muTail(0,'*','p');
     }
-    fprintf(stderr,"MU    %d source cells, %d thread cells, %s\n",
+    if(vm)fprintf(stderr,"MU    %d source cells, %d decoder cells, growing heap\n",mc,pos-DMBASE);
+    else fprintf(stderr,"MU    %d source cells, %d thread cells, %s\n",
             mc,pos-(extended?FAR:BASE),sites?"static slots":isHeap?"growing heap":"0 available slots");
     return 1;
 }

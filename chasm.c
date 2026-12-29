@@ -798,6 +798,23 @@ factor:
     }
 assemble:
     if(target){
+        /* The compact linker is speculative. Its cursors and native
+           handlers must fit disjoint address ranges. Keep the wide
+           linker available for every other program and for overflow. */
+        if(mu&&extended&&!golf&&!priceFile&&tokenCandidate()){
+            retry=vm=1;
+            if(!setjmp(overflow)){
+                mbCode();
+                retry=vm=0;return;
+            }
+            fprintf(stderr,"MU    %s, using ordinary wide link\n",failure);
+            free(more);more=NULL;free(thread);thread=NULL;
+            free(muImage);muImage=NULL;
+            space=farCap=mc=md=muCap=muBase=muEnd=muReset=muShort=nm=0;
+            usePrice=closingMU=dlayout=vm=retry=0;cachedPage=-1;
+            memset(price,0,sizeof price);
+            resetMB();
+        }
         mbCode();
         if(mu&&src==original&&!records)compareMU();
         if(records==2&&linear&&nphys<=5&&!earlyExit)streamMB(1);
