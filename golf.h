@@ -1232,7 +1232,121 @@ static void assignG(Walk *s,int p,int b){
     s->ram[p]=s->raw[p]=b;s->cost+=prices[b];s->used++;
     if(p>=s->len)s->len=p+1;
 }
+/* A straight-line search can let D roam the entire machine. Each
+   instruction changes at most one remote word. Log those writes
+   separately from the source and share the untouched fill. */
+enum { SHORT_CAP=96, REMOTE=2048 };
+typedef struct {
+    uint16_t a,d,k,used,count;
+    unsigned char raw[SHORT_CAP];
+    uint16_t word[SHORT_CAP],address[SHORT_CAP],value[SHORT_CAP];
+} ShortWalk;
+static int shortGet(const ShortWalk *s,int d,int cap,const uint16_t *fill){
+    if(d<cap)return s->word[d];
+    for(int i=s->count;i>0;i--)if(s->address[i-1]==d)return s->value[i-1];
+    return fill[d];
+}
+static int shortInc(int d){return d==F?0:d+1;}
+static void shortBind(ShortWalk *s,int p,int b){
+    s->raw[p]=s->word[p]=b;s->used++;
+}
+/* Prefer a direct hit, then a hit after one intervening instruction.
+   For an unassigned operand consider its eight legal spellings. */
+static int shortNear(int a,int v,int q,int d,int cap,int t){
+    if(!v&&d<cap){
+        for(int i=0;i<8;i++){
+            int b=spell[d%94][i],x=op(a,b);
+            if((ro(b)<127&&ro(b)==t)||(x<127&&x==t))return 3;
+        }
+        return 0;
+    }
+    if((ro(v)&255)==t||(op(a,v)&255)==t)return 3;
+    return (ro(q)&255)==t||(op(a,q)&255)==t||(op(F,q)&255)==t||
+        (op(ro(v),q)&255)==t||(op(op(a,v),q)&255)==t;
+}
+static void remoteWalk(Choice *best,int cap,int width,unsigned seed,int last){
+    assert(!mu&&allowEOF&&cap<=SHORT_CAP&&cap>2&&last>=0&&last<8);
+    tie=seed;
+    ShortWalk *pool=allocate(2*width,sizeof *pool),*beam=pool,*out=pool+width;
+    Edge *edges=allocate(26*width,sizeof *edges);
+    Rank *rank=allocate(52*width,sizeof *rank);
+    int *hash=allocate(65536,sizeof *hash),count=1;
+    uint16_t fill[MEM];
+    fill[cap-2]=code(cap-2,'v');fill[cap-1]=spell[(cap-1)%94][last];
+    for(int i=cap;i<MEM;i++)fill[i]=op(fill[i-1],fill[i-2]);
+    shortBind(beam,cap-2,fill[cap-2]);shortBind(beam,cap-1,fill[cap-1]);
+    shortBind(beam,0,code(0,'j'));
+    beam->d=beam->word[0]+1;beam->word[0]=Y[beam->word[0]-33];
+    for(int c=1;c<cap&&count;c++){
+        int cnt=0;
+        for(int i=0;i<count;i++){
+            ShortWalk *s=beam+i;
+            int a=s->a,d=s->d,k=s->k,w=s->word[c];
+            if(s->raw[c]&&(w<33||w>126))continue;
+            int fixed=w?X[(w+c)%94]:0;
+            if(w&&!fixed)fixed='o';
+            if(k==n-1&&(!fixed||fixed=='v')){
+                if(!fixed)shortBind(s,c,code(c,'v'));
+                for(int p=0;p<cap;p++)if(!s->raw[p])s->raw[p]=spell[p%94][6];
+                offer(best,s->raw,cap,c+1);goto done;
+            }
+            if(c+1==cap)continue;
+            int match=k<n-1&&(a&255)==src[k].a;
+            int known=d>=cap||s->raw[d],word=shortGet(s,d,cap,fill);
+            int f=shortInc(d),q=shortGet(s,f,cap,fill),next=shortGet(s,shortInc(f),cap,fill);
+            for(int j=0;j<26;j+=known&&j<24?8:1){
+                int cmd=j==25?'/':j==24?(match&&fixed!='o'?'<':'o'):"p*j"[j/8];
+                if(fixed&&fixed!=cmd)continue;
+                if(j<16&&match&&!fixed)continue;
+                int v=j>=24?0:known?word:spell[d%94][j%8];
+                if(c==d&&!w&&j<24&&v!=code(c,cmd))continue;
+                int dd=cmd=='j'?shortInc(v):f;
+                int x=cmd=='p'?op(a,v):cmd=='*'?ro(v):cmd=='/'?F:a;
+                /* The current cell must be encryptable. Avoid breaking
+                   future code, but allow writes to the two seed cells. */
+                if(j<16&&(d==c||(d>c&&d<cap-2))&&(x<33||x>126))continue;
+                int o=k+(cmd=='<'),ready=o==n-1||(x&255)==src[o].a;
+                int used=s->used+!s->raw[c]+(d!=c&&j<24&&!known);
+                int penalty=0;
+                if(j<24&&d>c&&d<cap-2&&d!=v){
+                    int ins=X[((j<16?x:v)+d)%94];
+                    if(ins=='i'||ins=='v')penalty=(cap-d)*400;
+                    if(ins=='<')penalty=3200;
+                }
+                int b=cmd=='j'?shortGet(s,dd,cap,fill):q;
+                int b2=cmd=='j'?shortGet(s,shortInc(dd),cap,fill):next;
+                int near=ready?0:shortNear(x,b,b2,dd,cap,src[o].a);
+                int key=-o*17000-ready*9700-near*2200+(int)(tieBreak()%9900)+penalty+
+                    (used-c-1)*1900+(s->raw[c+1]?3800:0)-(dd>=cap?1400:0);
+                unsigned h=(x*323u+(c+1)*323237u+dd*1701u+o*15u+(i%29)*23567u)%65536;
+                int e=hash[h]&65535;
+                if((hash[h]>>16)!=c){e=cnt++;hash[h]=(c<<16)|e;}
+                else if(rank[e].key<=key)continue;
+                rank[e]=(Rank){e,key};edges[e]=(Edge){x,i,v,cmd};
+            }
+        }
+        Rank *order=rankMoves(rank,rank+cnt,cnt);
+        count=cnt<width?cnt:width;
+        for(int i=0;i<count;i++){
+            Edge e=edges[order[i].id];ShortWalk *s=out+i;*s=beam[e.from];
+            int d=s->d,cmd=e.ins;
+            if(!s->raw[c])shortBind(s,c,code(c,cmd));
+            if(e.b&&d<cap&&!s->raw[d])shortBind(s,d,e.b);
+            s->a=e.value;
+            if(cmd=='p'||cmd=='*'){
+                if(d<cap)s->word[d]=s->a;
+                else{s->address[s->count]=d;s->value[s->count++]=s->a;}
+            }
+            if(cmd=='<')s->k++;
+            s->word[c]=Y[s->word[c]-33];s->d=shortInc(cmd=='j'?e.b:d);
+        }
+        ShortWalk *tmp=beam;beam=out;out=tmp;
+    }
+done:
+    free(hash);free(rank);free(edges);free(pool);
+}
 static void weave(Choice *best,int cap,int width,unsigned seed,int tail){
+    if(tail&REMOTE){remoteWalk(best,cap,width,seed,tail-REMOTE);return;}
     tie=seed;
     Walk *storage=allocate(2*width,sizeof *storage),*beam=storage,*out=beam+width;
     Edge *edges=allocate(34*width,sizeof *edges);
@@ -1948,6 +2062,15 @@ static void layoutText(int *len,int *steps){
     if(golf&&!priceFile&&emptyInput&&n>=6&&n<=24&&best.len>42&&best.len<90){
         allowEOF=1;
         tails(&best,best.len-2,768,2,TIGHT);
+        /* A halt in the penultimate slot leaves one unexecuted
+           operand. Try each legal ending with the full address space. */
+        if(!mu&&best.len>42){
+            for(int cap=best.len-5;cap<best.len;cap++){
+                Sweep plan[8];
+                for(int i=0;i<8;i++)plan[i]=(Sweep){cap,0,3,REMOTE+i,1536,0};
+                sweeps(&best,plan,8);
+            }
+        }
         allowEOF=0;
     }
     *len=best.len;*steps=best.steps;

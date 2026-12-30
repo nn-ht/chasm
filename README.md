@@ -61,6 +61,12 @@ The optimizer evaluates closed loops over bytes and pairs, propagates constants,
 
 For fixed output with empty input, `read x eof eof` allows the assembler to use EOF as a constant repeatedly. Omit that declaration when the program must ignore arbitrary input. Both modes can reuse operand cells when printing fixed output. The search tracks how each instruction changes the cells available for later reads. It models ternary subtraction on Dis and uses only width-independent rotations on Unshackled. Normal mode can also separate code and data to reduce setup and redirect costs. Searching long outputs can add minutes to assembly time.
 
+For short fixed output with empty input, Malbolge golf mode can search straight-line programs whose data pointer visits any of the 59,049 memory cells. Trials with the same ending share the initial memory fill. Each trial records its own writes so a later instruction can reuse a changed word.
+
+For long, repetitive fixed output, Malbolge golf mode can place two data bytes after the halt. These bytes determine a repeating six-word pattern in memory beyond the file. When a pattern saves space, the assembler also looks for shorter lengths that produce that pattern at different offsets. It widens the search for the final 128 instructions and replays the complete program before accepting a shorter result.
+
+If that search succeeds, the assembler can also revisit the data bank skipped by the opening jump. It preserves every cell the retained instructions read or modified. For each unused cell, it can choose any of the eight legal bytes when the rest of the program first needs the value. It tries up to two memory patterns and, when there are spare instructions before the last output, up to two shorter alignments. This extra search is limited to suffixes of at most 2,048 bytes.
+
 Run `make check` for functional and golf tests. The additional targets are `make stress`, `make flow`, `make scale` and `make bench`. To test external interpreters, set `CHASM_DIS`, `CHASM_MB` and `CHASM_MU` to their executable paths.
 
 ## Write a program

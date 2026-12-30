@@ -12,20 +12,24 @@ typedef uint64_t TailHash;
 typedef struct { TailWord address,value; unsigned char prev; } TailCell;
 typedef struct {
     TailHash hash;
-    int a,d,k,count;
+    int a,d,k,count,unused;
     TailWord low[TAIL_LOW];
     unsigned char slot[256];
     TailCell other[TAIL_EXTRA+1];
 } TailState;
-typedef struct { TailHash hash; int score,local; TailWord parent,a,d,k,op; } TailMove;
-typedef struct { TailWord parent; unsigned char op; } TailRecord;
+typedef struct { TailHash hash; int score,local; TailWord parent,a,d,k; unsigned char op,raw; } TailMove;
+/* An ordinary edge stores its instruction. A first read of a
+   reassigned bank cell also needs the seven-bit position and glyph.
+   These reads have just three possible operations. */
+typedef struct { TailWord parent,action; } TailRecord;
 
 typedef struct {
     unsigned char result[MEM],saved[MEM],text[MEM+1];
     const unsigned char *source;
-    int mode,length,goal,start,width,pad,resumeDis,weight[MEM+1],remain[MEM+1],count;
+    int mode,length,goal,start,width,pad,resumeDis,expand,reopen,weight[MEM+1],remain[MEM+1],count;
     TailWord memory[MEM],initial[MEM];
-    TailMove *moves,*sorted;
+    TailMove *moves;
+    int *sorted;
     TailState *pool;
     TailRecord *path;
     TailHash seen[TAIL_HASH];
@@ -70,6 +74,7 @@ static int tailReplay(Tail *r,const unsigned char *data,int size,TailState *root
     if(r->memory[0]!=tailSpelling(r,0,TAIL_JUMP)||r->start<=r->memory[0]+1)return 0;
     tailFill(r,r->memory,size);
     int a=0,d=1,k=0,base=r->memory[0];
+    unsigned char held[TAIL_LOW]={0};
     if(r->mode)r->memory[base]=Y[r->memory[base]-33];
     for(int c=base+1;c<size;c++,d=tailInc(d)){
         if(c==r->start&&root){
@@ -80,10 +85,17 @@ static int tailReplay(Tail *r,const unsigned char *data,int size,TailState *root
                It is independent of the file length above the old end. */
             if(r->resumeDis)memcpy(r->initial+size,r->memory+size,(MEM-size)*sizeof *r->memory);
             memcpy(root->low,r->memory,sizeof root->low);
+            /* The initial jump encrypts cell base. Only the data
+               strictly between it and the jump can be reassigned. */
+            if(r->reopen)for(int i=1;i<base;i++)if(!held[i]){
+                root->low[i]=UNKNOWN_WORD;root->unused++;
+            }
         }
         int cmd=r->mode?(r->memory[c]+c)%94:tailDecode(r->memory[c]);
         if(r->memory[c]!=data[c])return 0;
         if(root&&c<r->start&&d>=c&&(!r->resumeDis||(d>=r->start&&d<size)))return 0;
+        if(r->reopen&&root&&c<r->start&&d<base&&
+           (cmd==TAIL_MIX||cmd==TAIL_ROT||cmd==TAIL_MOVE))held[d]=1;
         switch(cmd){
         case TAIL_PRINT:
             if((!r->mode&&a==F)||(r->mode==2&&a>255))return 0;
@@ -128,7 +140,7 @@ static TailHash tailKey(int d,int a){
 /* Low addresses are dense. A sparse overlay holds writes to all
    other addresses, including cells initialized beyond the file. */
 static int tailGet(Tail *r,const TailState *s,int d){
-    if(d<TAIL_LOW)return s->low[d];
+    if(d<TAIL_LOW)return s->low[d]==UNKNOWN_WORD?0:s->low[d];
     for(int i=s->slot[d&255];i;i=s->other[i].prev)
         if(s->other[i].address==d)return s->other[i].value;
     return r->initial[d];
@@ -152,7 +164,8 @@ static void tailOffer(Tail *r,const TailState *s,int id,int cmd,int a,int d,int 
     int write=cmd==TAIL_MIX||cmd==TAIL_ROT;
     if(write&&s->d>=TAIL_LOW&&s->count==TAIL_EXTRA)return;
     TailHash h=s->hash;
-    if(write)h^=tailKey(s->d,a)^tailKey(s->d,old);
+    int bind=(write||cmd==TAIL_MOVE)&&s->d<TAIL_LOW&&s->low[s->d]==UNKNOWN_WORD;
+    if(write||bind)h^=tailKey(s->d,write?a:old)^tailKey(s->d,bind?UNKNOWN_WORD:old);
     int v=write&&d==s->d?a:tailGet(r,s,d),q=tailGet(r,s,tailInc(d)),t=k==r->length?0:r->text[k];
     int score=r->weight[k]+tailRandom32(r)%1970;
     if(k==r->length)score+=12000;
@@ -162,8 +175,12 @@ static void tailOffer(Tail *r,const TailState *s,int id,int cmd,int a,int d,int 
             (bankRotate(r->mode,v)&&tailHit(r,tailMix(r,ro(v),q),t))||
             tailHit(r,tailMix(r,tailMix(r,a,v),q),t)||
             tailNearByte(r,a,tailGet(r,s,tailInc(v)),t))score+=1480;
+    if(r->reopen){
+        score+=(s->unused-bind)*1000;
+        if(d<TAIL_LOW&&s->low[d]==UNKNOWN_WORD)score+=700;
+    }
     TailHash local=tailKey(a,k)^tailKey(v,q)^tailKey(d%13,tailGet(r,s,tailInc(tailInc(d))));
-    r->moves[r->count++]=(TailMove){h,score,local&(TAIL_HASH-1),id,a,d,k,cmd};
+    r->moves[r->count++]=(TailMove){h,score,local&(TAIL_HASH-1),id,a,d,k,cmd,bind?old:0};
 }
 static void tailRankMoves(Tail *r){
     int top=0,limit=0;
@@ -178,14 +195,19 @@ static void tailRankMoves(Tail *r){
     for(int i=0;i<=limit;i++){
         int n=r->bins[i];r->bins[i]=offset;offset+=n;
     }
-    for(int j=0;j<r->count;j++)r->sorted[r->bins[r->moves[j].score]++]=r->moves[j];
+    for(int j=0;j<r->count;j++)r->sorted[r->bins[r->moves[j].score]++]=j;
     memset(r->bins,0,(limit+1)*sizeof *r->bins);
 }
 static void tailFinish(Tail *r,int c,int id){
     memcpy(r->result,r->source,r->start);
     for(int i=c-1;i>=r->start;i--){
         TailRecord edge=r->path[(size_t)(i-r->start)*r->width+id];
-        r->result[i]=tailSpelling(r,i,edge.op);id=edge.parent;
+        int cmd=edge.action;
+        if(cmd>=512){
+            r->result[(cmd>>2)&127]=cmd>>9;
+            cmd=(cmd&3)==0?TAIL_MOVE:(cmd&3)==1?TAIL_ROT:TAIL_MIX;
+        }
+        r->result[i]=tailSpelling(r,i,cmd);id=edge.parent;
     }
     /* Leave A unchanged until the last print. Moving that print or
        the halt would change the initial values of the remote cells. */
@@ -205,19 +227,34 @@ static int tailSearch(Tail *r){
         for(int j=0;j<size;j++){
             const TailState *s=beam+j;
             int a=s->a,d=s->d,k=s->k,v=tailGet(r,s,d),x=tailInc(d);
+            int fresh=d<TAIL_LOW&&s->low[d]==UNKNOWN_WORD;
             if(tailHit(r,a,r->text[k]))tailOffer(r,s,j,TAIL_PRINT,a,x,k+1,v,c);
             else{
                 tailOffer(r,s,j,TAIL_WAIT,a,x,k,v,c);
                 if(a!=F)tailOffer(r,s,j,TAIL_READ,F,x,k,v,c);
-                if(bankRotate(r->mode,v))tailOffer(r,s,j,TAIL_ROT,ro(v),x,k,v,c);
-                tailOffer(r,s,j,TAIL_MIX,tailMix(r,a,v),x,k,v,c);
+                if(fresh){
+                    for(int i=0;i<8;i++){
+                        int p=spell[d%94][i];
+                        tailOffer(r,s,j,TAIL_ROT,ro(p),x,k,p,c);
+                        tailOffer(r,s,j,TAIL_MIX,op(a,p),x,k,p,c);
+                    }
+                }else{
+                    if(bankRotate(r->mode,v))tailOffer(r,s,j,TAIL_ROT,ro(v),x,k,v,c);
+                    tailOffer(r,s,j,TAIL_MIX,tailMix(r,a,v),x,k,v,c);
+                }
             }
-            if(v!=d&&(r->mode!=2||v<19683))tailOffer(r,s,j,TAIL_MOVE,a,tailInc(v),k,v,c);
+            if(fresh){
+                for(int i=0;i<8;i++){
+                    int p=spell[d%94][i];
+                    tailOffer(r,s,j,TAIL_MOVE,a,p+1,k,p,c);
+                }
+            }else if(v!=d&&(r->mode!=2||v<19683))tailOffer(r,s,j,TAIL_MOVE,a,tailInc(v),k,v,c);
         }
         tailRankMoves(r);
         int keep=0,stamp=c*8;
-        for(int j=0;j<r->count&&keep<r->width;j++){
-            TailMove u=r->sorted[j];
+        int limit=r->expand&&c<r->goal-128?r->width/2:r->width;
+        for(int j=0;j<r->count&&keep<limit;j++){
+            TailMove u=r->moves[r->sorted[j]];
             TailHash h=u.hash^tailKey(u.d,u.a)^tailKey(u.k,c);
             if(r->seen[h&(TAIL_HASH-1)]==h)continue;
             r->seen[h&(TAIL_HASH-1)]=h;
@@ -229,8 +266,14 @@ static int tailSearch(Tail *r){
             TailState *b=next+keep,*s=beam+u.parent;
             memcpy(b,s,offsetof(TailState,other)+(s->count+1)*sizeof(TailCell));
             b->hash=u.hash;b->d=u.d;b->a=u.a;b->k=u.k;
+            if(u.raw){b->low[s->d]=u.raw;b->unused--;}
             if(u.op==TAIL_ROT||u.op==TAIL_MIX)tailPut(b,s->d,u.a);
-            r->path[(size_t)(c-r->start)*r->width+keep++]=(TailRecord){u.parent,u.op};
+            int action=u.op;
+            if(u.raw){
+                assert(s->d<128&&u.raw<128);
+                action=(u.raw<<9)|(s->d<<2)|(u.op==TAIL_MOVE?0:u.op==TAIL_ROT?1:2);
+            }
+            r->path[(size_t)(c-r->start)*r->width+keep++]=(TailRecord){u.parent,action};
         }
         TailState *swap=beam;beam=next;next=swap;size=keep;
     }
@@ -247,7 +290,7 @@ static int tailTrial(Tail *r,int n,int prefix,int target,int beam,uint32_t tie){
     memset(r->seen,0,sizeof r->seen);memset(r->frequency,0,sizeof r->frequency);
     TailState root={0};
     if(!tailReplay(r,r->source,n,&root))return 0;
-    if(root.k>=r->length)return 0;
+    if(root.k>=r->length||(r->reopen&&!root.unused))return 0;
     r->remain[r->length]=1;
     for(int k=r->length-1;k>=0;k--)
         r->remain[k]=r->remain[k+1]+1+(k+1<r->length&&r->text[k]!=r->text[k+1]);
@@ -255,8 +298,10 @@ static int tailTrial(Tail *r,int n,int prefix,int target,int beam,uint32_t tie){
     for(int k=0;k<r->length;k++)
         r->weight[k+1]=r->weight[k]+(k&&r->text[k]==r->text[k-1]?1000:4600);
     r->pool=calloc(2*r->width,sizeof *r->pool);if(r->pool)r->pool[0]=root;
-    r->moves=calloc(5*r->width,sizeof *r->moves);
-    r->sorted=calloc(5*r->width,sizeof *r->sorted);
+    /* Wait, EOF and up to eight choices for each of rotate, mix and redirect. */
+    int fan=r->reopen?26:5;
+    r->moves=calloc(fan*r->width,sizeof *r->moves);
+    r->sorted=calloc(fan*r->width,sizeof *r->sorted);
     r->path=calloc((size_t)(r->goal-r->start)*r->width,sizeof *r->path);
     int ok=r->pool&&r->moves&&r->sorted&&r->path&&tailSearch(r);
     if(ok){
@@ -267,6 +312,92 @@ static int tailTrial(Tail *r,int n,int prefix,int target,int beam,uint32_t tie){
     return ok;
 }
 
+
+/* A good fill can recur at shorter lengths with a phase shift.
+   The last two bytes fix the recurrence. After its transient, two
+   consecutive matching words suffice to identify the whole cycle. */
+static void tailCycle(int *cycle,int x,int y){
+    for(int i=0;i<12;i++){
+        int z=op(y,x);x=y;y=z;
+        if(i>=6)cycle[i-6]=z;
+    }
+}
+static void rephaseTail(Tail *r,int n,int p,int *length){
+    int old=*length,cycle[6],trial[6],tried[6]={0},budget=2;
+    tailCycle(cycle,r->saved[old-2],r->saved[old-1]);
+    /* Reopen some of the prefix to give D a different starting
+       position. Double the beam only near the final writes. */
+    int lower=old-32;
+    if(r->reopen){
+        /* The new bank may have finished well before the final
+           print. Use that waiting run to bound the next two trials. */
+        lower=old;
+        while(lower>p+4&&r->saved[lower-5]==tailSpelling(r,lower-5,TAIL_WAIT))lower--;
+    }else if(p>=TAIL_LOW+10)p-=10;
+    r->expand=1;
+    for(int g=lower;g<*length&&budget;g++){
+        if(g<p+4)continue;
+        for(int k=0;k<64;k++){
+            int x=spell[(g-2)%94][k/8],y=spell[(g-1)%94][k%8];
+            tailCycle(trial,x,y);
+            int j=0;
+            while(j<6&&(trial[0]!=cycle[j]||trial[1]!=cycle[(j+1)%6]))j++;
+            if(j==6)continue;
+            int shift=(old-g+j)%6;
+            if(tried[shift])continue;
+            tried[shift]=1;budget--;
+            r->pair[0]=x;r->pair[1]=y;
+            if(tailTrial(r,n,p,g-2,2048,3)){
+                *length=g;memcpy(r->saved,r->result,g);
+            }
+            break;
+        }
+    }
+    r->expand=0;
+}
+
+/* For repetitive output, prefer fills whose small words can serve
+   both as pointers and as directly rotatable output. Break ties by
+   counting different low operands reachable by rotation and mixing. */
+static int bankCycleScore(int x,int y,const int *freq){
+    int w[6],score=0,addresses=0;
+    unsigned char seen[TAIL_LOW]={0};
+    tailCycle(w,x,y);
+    for(int i=0;i<6;i++){
+        int v=w[i],u=w[(i+5)%6];
+        if(v<TAIL_LOW&&ro(v)<256&&!(seen[v]&2)){
+            score+=freq[ro(v)];seen[v]|=2;
+        }
+        int a[]={v,ro(v),op(F,v),op(ro(u),v),op(op(F,u),v),op(ro(ro(u)),v)};
+        for(int j=0;j<6;j++)if(a[j]<TAIL_LOW&&!(seen[a[j]]&1)){
+            addresses++;seen[a[j]]|=1;
+        }
+    }
+    return score?score*(TAIL_LOW+1)+addresses:0;
+}
+static void reopenBank(Tail *r,int n,int *length,const int *freq){
+    int p=280;
+    if(*length<p+4||*length-p>2048)return;
+    struct Pick {int score,goal,x,y;} top[2]={{0}};
+    for(int g=*length-16;g<*length;g++)if(g>=p+4)for(int k=0;k<64;k++){
+        int x=spell[(g-2)%94][k/8],y=spell[(g-1)%94][k%8];
+        int score=bankCycleScore(x,y,freq);
+        if(score<=top[1].score)continue;
+        int i=score>top[0].score?0:1;
+        if(!i)top[1]=top[0];
+        top[i]=(struct Pick){score,g,x,y};
+    }
+    int prior=*length;
+    r->reopen=r->expand=1;
+    for(int i=0;i<2;i++)if(top[i].score&&top[i].goal<*length){
+        r->pair[0]=top[i].x;r->pair[1]=top[i].y;
+        if(tailTrial(r,n,p,top[i].goal-2,2048,3)){
+            *length=top[i].goal;memcpy(r->saved,r->result,*length);
+        }
+    }
+    if(*length<prior)rephaseTail(r,n,p,length);
+    r->reopen=r->expand=0;
+}
 
 /* Two legal data cells after halt decouple the memory fill from the
    last two executed instructions. Rank fills by the frequency of
@@ -303,6 +434,10 @@ static void seededTail(Tail *r,int n,int p,int wide,int *length){
         if(tailTrial(r,n,p,goal[i]-2,wide?2048:448,34)){
             *length=goal[i];memcpy(r->saved,r->result,*length);
         }
+    }
+    if(wide&&*length<n){
+        rephaseTail(r,n,p,length);
+        reopenBank(r,n,length,freq);
     }
     r->pad=0;
 }
