@@ -1,7 +1,7 @@
 /* Copyright (C) 2026 Nunziante Immediata. GNU GPL version 3 only. */
 /* After a data bank, a fixed-output stream can use the rest of the
    machine as scratch space. Fix the file length and final print/halt
-   first. This gives the entire initial memory beyond the new file.
+   or a pair of legal seed bytes first. This fixes the remote memory.
    The search never reads the suffix it is still constructing. */
 #include <stddef.h>
 
@@ -23,13 +23,14 @@ typedef struct { TailWord parent; unsigned char op; } TailRecord;
 typedef struct {
     unsigned char result[MEM],saved[MEM],text[MEM+1];
     const unsigned char *source;
-    int mode,length,goal,start,width,weight[MEM+1],remain[MEM+1],count;
+    int mode,length,goal,start,width,pad,resumeDis,weight[MEM+1],remain[MEM+1],count;
     TailWord memory[MEM],initial[MEM];
     TailMove *moves,*sorted;
     TailState *pool;
     TailRecord *path;
     TailHash seen[TAIL_HASH];
     int frequency[TAIL_HASH],bins[65536];
+    unsigned char pair[2];
     uint32_t seed;
 } Tail;
 
@@ -72,14 +73,17 @@ static int tailReplay(Tail *r,const unsigned char *data,int size,TailState *root
     if(r->mode)r->memory[base]=Y[r->memory[base]-33];
     for(int c=base+1;c<size;c++,d=tailInc(d)){
         if(c==r->start&&root){
-            if(d>=r->start)return 0;
+            if(d>=r->start&&(!r->resumeDis||d<size))return 0;
             root->a=a;root->d=d;root->k=k;
             memcpy(r->initial,r->memory,r->start*sizeof *r->memory);
+            /* A Dis prefix may have written to the zero-filled region.
+               It is independent of the file length above the old end. */
+            if(r->resumeDis)memcpy(r->initial+size,r->memory+size,(MEM-size)*sizeof *r->memory);
             memcpy(root->low,r->memory,sizeof root->low);
         }
         int cmd=r->mode?(r->memory[c]+c)%94:tailDecode(r->memory[c]);
         if(r->memory[c]!=data[c])return 0;
-        if(root&&c<r->start&&d>=c)return 0;
+        if(root&&c<r->start&&d>=c&&(!r->resumeDis||(d>=r->start&&d<size)))return 0;
         switch(cmd){
         case TAIL_PRINT:
             if((!r->mode&&a==F)||(r->mode==2&&a>255))return 0;
@@ -96,7 +100,7 @@ static int tailReplay(Tail *r,const unsigned char *data,int size,TailState *root
         case TAIL_MIX:a=r->memory[d]=tailMix(r,a,r->memory[d]);break;
         case TAIL_WAIT:break;
         case TAIL_HALT:
-            if(c!=size-1)return 0;
+            if(c!=size-1-(root?0:r->pad))return 0;
             if(root)r->length=k;
             else if(k!=r->length)return 0;
             return 1;
@@ -185,6 +189,7 @@ static void tailFinish(Tail *r,int c,int id){
     }
     /* Leave A unchanged until the last print. Moving that print or
        the halt would change the initial values of the remote cells. */
+    if(r->resumeDis)r->goal=c+2; /* Dis always fills with zero. */
     for(int i=c;i<r->goal-2;i++)r->result[i]=tailSpelling(r,i,TAIL_WAIT);
     r->result[r->goal-2]=tailSpelling(r,r->goal-2,TAIL_PRINT);
     r->result[r->goal-1]=tailSpelling(r,r->goal-1,TAIL_HALT);
@@ -193,7 +198,8 @@ static int tailSearch(Tail *r){
     TailState *beam=r->pool,*next=r->pool+r->width;
     int size=1;
     r->initial[r->goal-1]=tailSpelling(r,r->goal-1,TAIL_HALT);r->initial[r->goal-2]=tailSpelling(r,r->goal-2,TAIL_PRINT);
-    tailFill(r,r->initial,r->goal);
+    for(int i=0;i<r->pad;i++)r->initial[r->goal+i]=r->pair[i];
+    if(!r->resumeDis)tailFill(r,r->initial,r->goal+r->pad);
     for(int c=r->start;c<r->goal-1&&size;c++){
         r->count=0;
         for(int j=0;j<size;j++){
@@ -235,7 +241,7 @@ static int tailSearch(Tail *r){
    candidate never becomes the source of a later prefix. */
 static int tailTrial(Tail *r,int n,int prefix,int target,int beam,uint32_t tie){
     r->start=prefix;r->goal=target;r->width=beam;r->seed=tie;
-    if(r->start<TAIL_LOW||r->start+2>r->goal||r->goal>=n)return 0;
+    if(r->start<TAIL_LOW||r->start+2>r->goal||r->goal+r->pad>=n)return 0;
     if((size_t)(r->goal-r->start)*r->width>1u<<24)return 0;
     memset(r->initial,0,sizeof r->initial);
     memset(r->seen,0,sizeof r->seen);memset(r->frequency,0,sizeof r->frequency);
@@ -253,11 +259,86 @@ static int tailTrial(Tail *r,int n,int prefix,int target,int beam,uint32_t tie){
     r->sorted=calloc(5*r->width,sizeof *r->sorted);
     r->path=calloc((size_t)(r->goal-r->start)*r->width,sizeof *r->path);
     int ok=r->pool&&r->moves&&r->sorted&&r->path&&tailSearch(r);
-    if(ok)ok=tailReplay(r,r->result,r->goal,NULL);
+    if(ok){
+        memcpy(r->result+r->goal,r->pair,r->pad);
+        ok=tailReplay(r,r->result,r->goal+r->pad,NULL);
+    }
     free(r->path);free(r->sorted);free(r->moves);free(r->pool);
     return ok;
 }
 
+
+/* Two legal data cells after halt decouple the memory fill from the
+   last two executed instructions. Rank fills by the frequency of
+   output bytes available from neighbouring words. Try both cycles
+   with recurring operands and cycles with six different operands. */
+static void seededTail(Tail *r,int n,int p,int wide,int *length){
+    int freq[256]={0},high[2]={0},goal[2]={0};
+    unsigned char pair[2][2];
+    for(int i=0;i<r->length;i++)freq[r->text[i]]++;
+    initSpelling();
+    for(int g=n-1;g>=n-16&&g>=p+4;g--)for(int k=0;k<64;k++){
+        int x=spell[(g-2)%94][k/8],y=spell[(g-1)%94][k%8];
+        int w[14]={x,y},score=0,repeat=0;
+        for(int i=2;i<14;i++)w[i]=op(w[i-1],w[i-2]);
+        unsigned char seen[256]={0};
+        for(int i=8;i<14;i++){
+            int u=w[i-1],v=w[i];
+            repeat|=i>=10&&w[i-2]==v;
+            int a[]={v,op(F,v),ro(v),op(u,v),op(ro(u),v)};
+            for(int j=0;j<5;j++){
+                if((j==2&&!bankRotate(r->mode,v))||(j==4&&!bankRotate(r->mode,u)))continue;
+                int b=a[j]&255;
+                if(!seen[b]&&tailHit(r,a[j],b)){score+=freq[b];seen[b]=1;}
+            }
+        }
+        if(score>high[repeat]){
+            high[repeat]=score;goal[repeat]=g;
+            pair[repeat][0]=x;pair[repeat][1]=y;
+        }
+    }
+    r->pad=2;
+    for(int i=0;i<2;i++)if(goal[i]&&goal[i]<*length){
+        memcpy(r->pair,pair[i],2);
+        if(tailTrial(r,n,p,goal[i]-2,wide?2048:448,34)){
+            *length=goal[i];memcpy(r->saved,r->result,*length);
+        }
+    }
+    r->pad=0;
+}
+
+static int tailPrefix(int n){
+    int p=n<620?n/3:n<1100?370:590;
+    return p<TAIL_LOW?TAIL_LOW:p;
+}
+
+/* Once the first pass has chosen its length, try new alignments on
+   that image. Keep the source immutable throughout this second pass. */
+static void refineTail(Tail *r,int *length,int wide){
+    int n=*length;
+    if(n<TAIL_LOW+3)return;
+    int p=tailPrefix(n);
+    if(r->mode)seededTail(r,n,n-p>640&&!wide?n-640:p,wide,length);
+    else r->resumeDis=1;
+    const int cuts[]={12,7,3,1};
+    for(int i=0;i<4;i++){
+        int start=n-(192>>i),g=n-cuts[i];
+        if(start<TAIL_LOW)start=TAIL_LOW;
+        if(g>=*length||!tailTrial(r,n,start,g,512,2))continue;
+        *length=r->goal;memcpy(r->saved,r->result,*length);
+    }
+    if(!r->mode){
+        /* A loose upper bound suffices. The first reachable halt
+           determines the actual size for a zero-filled machine. */
+        for(int span=96;span<=768;span*=2){
+            int start=n-span<TAIL_LOW?TAIL_LOW:n-span;
+            if(tailTrial(r,n,start,*length-1,1024,34)){
+                *length=r->goal;memcpy(r->saved,r->result,*length);
+            }
+            if(start==TAIL_LOW)break;
+        }
+    }
+}
 
 /* A compact alphabet with frequent repeats justifies a wider beam,
    as in the original reservoir search. Compete against the original
@@ -273,14 +354,19 @@ static void shortenTail(int mode,unsigned char *data,int *length){
     Tail *r=calloc(1,sizeof *r);
     if(!r)return;
     r->mode=mode;r->source=data;
-    int p=n<620?n/3:n<1100?370:590;
-    if(p<TAIL_LOW)p=TAIL_LOW;
+    int p=tailPrefix(n);
     if(mode!=1&&n-p>640)p=n-640;
     int tail=n-(n/3>95?n/3:95);
     if(mode!=1&&n-tail>256)tail=n-256;
     r->start=TAIL_LOW;
     TailState root={0};
-    if(!tailReplay(r,r->source,n,&root)||root.k==r->length){free(r);return;}
+    if(!tailReplay(r,r->source,n,&root)||root.k==r->length){
+        if(!mode){
+            refineTail(r,length,0);
+            if(*length<n)memcpy(data,r->saved,*length);
+        }
+        free(r);return;
+    }
     for(int i=0;i<r->length;i++){
         distinct+=!used[r->text[i]]++;
         repeats+=i&&r->text[i]==r->text[i-1];
@@ -300,5 +386,8 @@ static void shortenTail(int mode,unsigned char *data,int *length){
         memcpy(r->saved,r->result,g);*length=g;
     }
     if(*length<n)memcpy(data,r->saved,*length);
+    int prior=*length;
+    refineTail(r,length,wide);
+    if(*length<prior)memcpy(data,r->saved,*length);
     free(r);
 }

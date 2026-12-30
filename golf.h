@@ -1943,6 +1943,13 @@ static void layoutText(int *len,int *steps){
         allowEOF=0;
     }
     if(!bank)reuseBank(&best,mu?2:1);
+    /* Revisit the unshifted bank once the other layouts give a tight
+       length bound. Search each seed pair independently. */
+    if(golf&&!priceFile&&emptyInput&&n>=6&&n<=24&&best.len>42&&best.len<90){
+        allowEOF=1;
+        tails(&best,best.len-2,768,2,TIGHT);
+        allowEOF=0;
+    }
     *len=best.len;*steps=best.steps;
 }
 

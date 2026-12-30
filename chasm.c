@@ -604,6 +604,35 @@ static int flagLayout(void){
     }
     return flagThread();
 }
+/* A token dictionary can save source bytes at the cost of more
+   executed instructions. Price both complete images in plain golf,
+   retaining the native link on a tie or a failed token trial. */
+static void golfLinkMU(int compare){
+    unsigned char *wide=NULL;
+    int bytes=0;
+    if(trialMU()){
+        if(compare)compareMU();
+        /* The compact loader occupies a full twelve-trit page. */
+        if(mc<=WM){retry=0;return;}
+        wide=muImage;bytes=mc;
+    }else{
+        fprintf(stderr,"MU    %s, trying tokens\n",failure);
+        free(muImage);free(more);free(thread);
+        more=NULL;thread=NULL;space=farCap=0;
+    }
+    extended=vm=glyphMode=1;
+    int ok=trialMU();
+    if(!ok){
+        if(!wide)error("%s",failure);
+        fprintf(stderr,"MU    %s, keeping wide link\n",failure);
+        free(more);free(thread);more=NULL;thread=NULL;space=farCap=0;
+    }
+    if(!ok||(wide&&bytes<=mc)){
+        free(muImage);muImage=wide;mc=bytes;
+    }else free(wide);
+    extended=vm=retry=dlayout=usePrice=closingMU=0;
+    fprintf(stderr,"MU    kept %d source cells\n",mc);
+}
 /* Only retry capacity failures. A parser or verifier error is final. */
 static void compile(int target){
     Ins *original=src;
@@ -801,7 +830,11 @@ assemble:
         /* The compact linker is speculative. Its cursors and native
            handlers must fit disjoint address ranges. Keep the wide
            linker available for every other program and for overflow. */
-        if(mu&&extended&&!golf&&!priceFile&&tokenCandidate()){
+        if(mu&&extended&&!priceFile&&tokenCandidate()){
+            if(golf){
+                golfLinkMU(src==original);
+                goto linked;
+            }
             retry=vm=1;
             if(!setjmp(overflow)){
                 mbCode();
@@ -856,6 +889,7 @@ assemble:
         if(slots<recordSlots)error("record needs %d slots, have %d",recordSlots,slots);
         fprintf(stderr,"Dis   %d available slots%s\n",slots,slots?spinFull?" (pairs + peak stack, loops on exhaustion)":" (pairs + peak stack, overflow unchecked)":"");
     }
+linked:
     threaded=retry=0;nphys=phys0;
     unpack(original,labels,length,flags0);
 }

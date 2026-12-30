@@ -77,6 +77,26 @@ def paged():
 
 with TemporaryDirectory() as work:
     folder = Path(work)
+    # The same heap loop first favors native code, then a smaller
+    # (slower) token image, then outgrows the token table entirely.
+    for count, size, steps in [(2200, 816992, 821995), (3000, 850000, 25000000),
+                               (4000, 1476908, 1495404)]:
+        rng = random.Random(995)
+        lines = ["mov xs N", "read x", "again: beq x eof finish", "pair xs x xs"]
+        for i in range(count):
+            lines.extend([f"bump s{rng.randrange(7)} L{i}", f"flip s{rng.randrange(7)}", f"L{i}:"])
+        lines.extend(["read x", "jmp again", "finish: null xs done", "car c xs",
+                      "write c", "cdr xs xs", "jmp finish", "done: halt"])
+        asm = folder / f"wide-golf-{count}.chasm"
+        asm.write_text("\n".join(lines) + "\n")
+        subprocess.run([ROOT / "chasm", "-golf", "-t", "mu", asm], check=True)
+        image = asm.with_suffix(".mu")
+        result = subprocess.run([ROOT / "tests/large-machine", "mu", image],
+                                input=b"abc", capture_output=True, check=True)
+        print(asm.stem, image.stat().st_size, "cells,", int(result.stderr), "steps", flush=True)
+        assert image.stat().st_size <= size
+        assert result.stdout == b"cba" and int(result.stderr) <= steps
+
     # No repeated body is needed to fill either fixed machine.
     rng = random.Random(310)
     program, stream, answer = ["read x"], bytearray(b"X"), bytearray()

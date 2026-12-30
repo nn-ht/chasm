@@ -6,6 +6,11 @@ static int rowMode,muEndCode,lowMU;
 static int seedStart,seedEnd,glyphMode,slideMU;
 static int speedFit,closingMU,touches,muGap,muSplit,muRoom,muMid,muStride=4;
 static int mc,md,muCap,muBase,muEnd,muReset,muShort;
+/* While measuring a native initializer, tag only the low D walks.
+   These temporary bytes are outside the source alphabet. A single
+   j encodes its start, longer walks encode both endpoints. */
+enum { MU_WALK=128, MU_DEST=160, MU_HOP=192, MU_CUT=224 };
+static int traceMU;
 static void muByte(int o){
     if(mc>=muCap){
         if(muCap>INT32_MAX/2)error("Unshackled image too large for host offsets");
@@ -37,27 +42,27 @@ static void routes(int end,const int *jump,int sign){
    thread. Price a candidate by shortest paths between all pairs.
    Only forward shortcuts change, so all destinations stay reachable. */
 static int samplesMU[30][30],guideMU[30][30],trainingMU,recordMU;
-static int travelMU(const int *jumps){
-    int cost=0;
+static long long travelMU(const int *jumps,int freq[][30]){
+    long long cost=0;
     for(int t=2;t<=29;t++){
         int dist[30]={0};
         for(int p=t-1;p>=1;p--){
             int j=jumps[p];
             dist[p]=1+(j>p&&j<=t&&dist[j]<dist[p+1]?dist[j]:dist[p+1]);
-            cost+=dist[p]*guideMU[p][t];
+            cost+=(long long)dist[p]*freq[p][t];
         }
     }
     return cost;
 }
 static void fitMU(int *jumps){
-    int price=travelMU(jumps),prev;
+    long long price=travelMU(jumps,guideMU),prev;
     do{
         prev=price;
         for(int k=28;k>=2;k--)if(jumps[k]){
             int best=jumps[k];
             for(int j=k+2;j<=29;j++){
                 jumps[k]=j;
-                int cost=travelMU(jumps);
+                long long cost=travelMU(jumps,guideMU);
                 if(cost<price){best=j;price=cost;}
             }
             jumps[k]=best;
@@ -65,11 +70,20 @@ static void fitMU(int *jumps){
     }while(price<prev);
 }
 static void muWalk(int to){
+    int off=mc,start=md;
     assert(to>=md);
     if(recordMU&&md>=1&&md<to&&md<29)samplesMU[md][to<29?to:29]++;
     while(md<to){
         int next=md>=0&&md<muShort?(muShort==29?hop[md][to<29?to:29]:skip[md]):0;
         if(next&&next<=to)muJump(next);else muByte('o');
+    }
+    if(traceMU&&start>=1&&start<29){
+        int end=to<29?to:29;
+        if(end>start+1){
+            int last=mc-1-(to-end);
+            if(last==off)muImage[off]=MU_HOP+start;
+            else{muImage[off]=MU_WALK+start;muImage[last]=MU_DEST+end;}
+        }
     }
 }
 /* The marker uses only a few of the low cells. Use other legal
@@ -103,6 +117,7 @@ static void routeSeed(int pass){
     }
     early=pass;
 }
+static int exitJump;
 static void muAt(int q,int o){
     if(closingMU==2&&md>30&&md>q){muWalk(129);muJump(1);}
     if(early){
@@ -162,6 +177,7 @@ static void muAt(int q,int o){
         if(md>39){muWalk(97);muJump(37);}
         if(md>q){muWalk(39);muJump(1);}
     }
+    if(exitJump&&md<=29&&exitJump<=q){muWalk(29);muJump(exitJump);}
     muWalk(q);muByte(o);
 }
 static int muValue[32],muLoc[32],nm;
@@ -284,7 +300,7 @@ static void glyphSearch(void){
 }
 static int cachedPage=-1,usePrice;
 static int pageMask(int bit){return bit==1?43:31+bit+(bit>=8);}
-enum { WIDE=4*MEM, WM=9*MEM, DPOST=355200 };
+enum { WIDE=4*MEM, WM=9*MEM, DPOST=355200, DMBASE=30200 };
 static void muSet(int q,int v){
     if(vm&&v>=WIDE){
         int bits=(v-WIDE)/MEM;
@@ -442,7 +458,7 @@ static void muSeed(void){
     int top=shift==5?6561:19683;
     assert(mc<2*top);
     /* Move whole writes into the gap after the actual bootstrap. */
-    muGap=!rowMode&&!lowMU&&nb&&golf&&!priceFile?mc+2:0;
+    muGap=!vm&&!rowMode&&!lowMU&&nb&&golf&&!priceFile?mc+2:0;
     if(vm){
         mc=6*MEM+1;md=45;
         for(int q=31;q<=33;q+=2){
@@ -610,17 +626,18 @@ static void pointerMasks(int lo,int hi){
         finalCount[x]=n;
     }
 }
-static void pointerMoves(Move *m,int base,int x,int cost,unsigned seq,int depth){
+static void pointerMoves(Move *m,int base,int x,int cost,unsigned seq,int depth,int wide){
     int h=x%MEM/243;
     int count=depth==1?finalCount[h]:nm+1;
     for(int j=0;j<count;j++){
         int i=depth==1?finalMask[h][j]:j;
+        if(wide&&i==nm)continue;
         int y=wordOp(i,x);
         if(y<0)continue;
         int c=cost+price[i]+(seq!=0);
         unsigned w=(seq<<6)+i+1;
         if(y>base&&y<=base+MU_RUN&&c<m[y-base].cost)m[y-base]=(Move){c,w};
-        if(depth>1)pointerMoves(m,base,y,c,w,depth-1);
+        if(depth>1)pointerMoves(m,base,y,c,w,depth-1,wide);
     }
 }
 static void shiftPointer(unsigned w){
@@ -937,7 +954,8 @@ static void sweepOptions(int start,int i,int count,const int *data,const int *ex
         int q=start+j,v=data[j];
         for(int k=0;k<run.rows;k++)run.cmd[k][run.len]='o';
         if(v==EMPTY||v==SCRATCH||valid(q,v)){run.seed[run.len]=muImage[q];sweepEnds(&run);continue;}
-        assert(v>=0&&v<FAR);
+        /* Cursor prefixes need the full single-word synthesizer. */
+        if(v<0||v>=FAR)break;
         nstartMU=0;
         for(int h=muStride-1;h>=0;h--)for(int a=33;a<=126;a++){
             if(a%muStride!=h||!valid(q,a)||(!run.rows&&(a<43||a>95)))continue;
@@ -1062,6 +1080,7 @@ static void stripesMU(int start,int count,int *data){
                 muJump(muImage[md]+1);
             }
             muWalk((md+muStride-1)/muStride*muStride);muJump(1);
+            if(traceMU&&muGap&&md==1&&muImage[mc-1]==code(mc-1,'j'))muImage[mc-1]=MU_CUT;
             if(muGap&&mc<=muRoom)muMid=muSplit=mc;
             else if(muGap&&records!=ROM&&mc-muMid<39366-30054-32)muSplit=mc;
         }
@@ -1073,7 +1092,7 @@ static void stripesMU(int start,int count,int *data){
 /* Each visit returns D to 1. Opening a run costs one pointer
    setup and a reset. Later visits pay their distance from the
    pointer. Price both with the emitter, then optimize each page. */
-static void muBlock(int first,int count,int *data){
+static void standardBlock(int first,int count,int *data){
     static int cost[MEM+1],next[MEM],visits[MEM],better[MEM],setup[MEM];
     static unsigned path[MEM];
     int save=mc,where=md;
@@ -1124,10 +1143,15 @@ static void muBlock(int first,int count,int *data){
         cost[j]=INT32_MAX;path[j]=0;
         Move movesTo[MU_RUN+1];
         for(int i=1;i<=MU_RUN;i++)movesTo[i]=(Move){i+j<count?setup[j+i]:0,0};
-        if(first<FAR){
-            int lo=q/243,hi=(q+MU_RUN-1)/243;
+        /* Page selectors contain only zeroes and twos. A low
+           mask preserves each high two, and treats each other high
+           trit like the leading trit. Forbid rotations across this
+           boundary. Every winning move finishes with a zero prefix. */
+        if(first<FAR||!priceFile){
+            int a=first<FAR?q-1:(q-1)%MEM;
+            int lo=(a+1)/243,hi=(a+MU_RUN)/243;
             if(lo!=rowLow||hi!=rowHigh){rowLow=lo;rowHigh=hi;pointerMasks(lo,hi);}
-            pointerMoves(movesTo,q-1,q-1,0,0,3);
+            pointerMoves(movesTo,a,a,0,0,3,first>=FAR);
         }
         if(joint){memcpy(shifts[j],movesTo,sizeof movesTo);continue;}
         /* cost[j] excludes the pointer setup at j. Destination i
@@ -1156,10 +1180,34 @@ static void muBlock(int first,int count,int *data){
         }
         usePrice=first<FAR?better[i]:0;
         muSet(first+i,data[i]);usePrice=0;
+        if(traceMU&&muGap&&md==1&&muImage[mc-1]==code(mc-1,'j'))muImage[mc-1]=MU_CUT;
         if(muGap&&mc<=muRoom)muMid=muSplit=mc;
         else if(muGap&&records!=ROM&&mc-muMid<39366-30054-32)muSplit=mc;
     }
     recordMU=0;
+}
+/* The native decoder has a mixture of ordinary words and wide
+   cursor masks. A wide constant ends a shared sweep. Measure both
+   encodings with the same linked words, mask bank and incoming D. */
+static void muBlock(int first,int count,int *data){
+    if(!vm||!golf||first!=DMBASE+1){standardBlock(first,count,data);return;}
+    int start=mc,d=md;
+    unsigned char *seed=allocate(count,1);
+    memcpy(seed,muImage+first,count);
+    standardBlock(first,count,data);
+    int end=mc,where=md,base=muBase;
+    unsigned char *original=allocate(end-start+count,1);
+    memcpy(original,muImage+start,end-start);
+    memcpy(original+end-start,muImage+first,count);
+    memcpy(muImage+first,seed,count);
+    mc=start;md=d;
+    stripesMU(first,count,data);
+    if(mc>=end||md!=where){
+        memcpy(muImage+start,original,end-start);
+        memcpy(muImage+first,original+end-start,count);
+        mc=end;md=where;muBase=base;
+    }
+    free(seed);free(original);
 }
 static void muPages(void){
     /* Visit a ten-trit address so W >= 20. Construct every page
@@ -1408,7 +1456,9 @@ static void copyExit(int q,int from){
     muSet(q,MEM+H);muAt(from,'p');muAt(from+1,'p');muAt(q,'p');
 }
 #include "foldmu.h"
+#include "bank.h"
 static int muStart(void){
+    traceMU=exitJump=0;
     int bridge=extended?42:27,reset=extended?44:30;
     recordMU=0;memset(samplesMU,0,sizeof samplesMU);
     slideMU=nb&&golf&&!priceFile&&!extended&&!lookup&&!rowMode&&(needPorts||ptrTest||records==ROM);
@@ -1492,6 +1542,8 @@ static int muStart(void){
         for(int i=0;i<trained;i++)muMask(q[i],key[i]);
         muPaths(&standard,MEM+H,0);
     }
+    int startCode=mc,startD=md;
+    int adapt=golf&&!priceFile&&(trainingMU||extended)&&!vm&&!rowMode&&nb;
     if(trainingMU){
         muShort=0;fitMU(jumps);
         muSet(4,jumps[4]-1);muSet(2,jumps[2]-1);
@@ -1503,6 +1555,8 @@ static int muStart(void){
     }
     if(nb)for(int i=5;i<29;i++)if(jumps[i])muSet(i,jumps[i]-1);
     muAt(30,'j');md=1;muReset=30;muShort=nb?29:5;
+    int firstCode=mc;
+    traceMU=adapt;
     if(nb)routes(29,jumps,1);
     if(!nb){
         muLinear(0);
@@ -1557,6 +1611,12 @@ static int muStart(void){
         }
         muBlock(muBase,muEnd-muBase,mem+muBase);
     }
+    int budget=0;
+    if(traceMU){
+        traceMU=0;
+        budget=recodeMU(startCode,startD,firstCode,jumps,more);
+    }
+    int lowEnd=0,highStart=0;
     /* Relocate whole writes into the unused spans below the thread.
        Only move straight-line code ending with D=1. The i through
        cell 25 then enters the high stream with D=26 as usual. */
@@ -1568,8 +1628,8 @@ static int muStart(void){
             if(i==muMid){muAt(bridge,'i');mc=30054;muAt(reset,'j');md=1;}
             muImage[mc]=33+(muImage[i]-33+i-mc)%94;mc++;
         }
-        muAt(25,'i');
-        mc=MEM;md=26;muAt(30,'j');md=where;
+        lowEnd=mc;muAt(25,'i');
+        mc=MEM;md=26;muAt(30,'j');md=where;highStart=mc;
         int shift=muSplit-mc;
         for(int i=muSplit;i<end;i++)muImage[mc++]=33+(muImage[i]-33+shift)%94;
     }
@@ -1582,7 +1642,16 @@ static int muStart(void){
     if(trained||more){nm=baseMasks;muPaths(&standard,MEM+H,0);}
     if(more)muSet(39,0); /* Restore the exit writer's return. */
     int dendcode=vm?dpost():0;
-    muShort=0;muSet(2,BASE-1);
+    /* Retire only the two shortcuts used by the handoff. The
+       remaining forward edges are still live during exit setup. */
+    muShort=0;
+    if(adapt){
+        jumps[2]=jumps[4]=0;routes(29,jumps,1);muShort=29;
+    }
+    if(adapt&&slideMU&&more&&md==40){muAt(44,'j');md=1;}
+    int closeAt=mc,closeD=md;
+    if(adapt&&slideMU&&md==1)fitExit();
+    muSet(2,BASE-1);
     muImage[BASE-3]=code(BASE-3,'i');
     if(records==ROM){
         muReset=0;closingMU=1;
@@ -1647,7 +1716,12 @@ static int muStart(void){
     if(sparsePage){
         muReset=0;closingMU=1;muLoc[0]=44;muSet(1,code(1,'v'));
     }else if(slideMU){muLoc[0]=44;muSet(1,code(1,'i'));}
-    closingMU=0;muAt(2,'j');md=BASE;muByte('i');muEndCode=mc;
+    exitJump=closingMU=muShort=0;muAt(2,'j');md=BASE;muByte('i');muEndCode=mc;
+    if(closeD==1&&budget&&(lowMU||records==ROM)){
+        packExit(lowEnd,highStart,closeAt,budget);
+        muEndCode=mc;
+    }
+    if(adapt&&lowMU&&sparsePage&&!slideMU&&muStride==2)sparseTail();
     if(vm){if(mc>=DSECOND-4)full("exit code does not fit");mc=dendcode;}
     if(extended||isHeap||has[IN]){
         /* The six fill residues for the 39,61 seed are

@@ -356,7 +356,7 @@ halt
             for t in ('dis','mb','mu'):
                 assert prefix.with_suffix('.'+t).stat().st_size < limit
                 run(prefix,t,data,expected)
-    for data,target,limit in [(b'Hello, world!','mb',67), (b'Puppy Hog!','mb',51),
+    for data,target,limit in [(b'Hello, world!','mb',64), (b'Puppy Hog!','mb',51),
                               (b'hello','mu',51), (b'golf','mu',51), (b'abcd','mb',22), (b'ThiRTY','mb',30),
                               (b'-1073741824','mb',47), (b'Hello, World!', 'dis', 107),
                               (b'.','dis',12), (b'Z'*1025,'mu',1078),
@@ -628,8 +628,8 @@ halt
                      for i in range(1, 101))
     source.write_text('read x eof eof\n' + ''.join(f'out {ord(c)}\n' for c in data) + 'halt\n')
     sp.run([*cc, '-golf', '-t', 'mb', source], check=True, capture_output=True)
-    assert run(prefix, 'mb', b'', data.encode()) <= 1616
-    assert prefix.with_suffix('.mb').stat().st_size <= 1714
+    assert run(prefix, 'mb', b'', data.encode()) <= 1600
+    assert prefix.with_suffix('.mb').stat().st_size <= 1700
     # The same suffix search works with Dis zero fill and the
     # width-independent subset of Unshackled rotations.
     def happy(x):
@@ -638,7 +638,7 @@ halt
         return x == 1
 
     sequences = [
-        ('dis', [i for i in range(1, 51) if bin(i).count('1') in (2, 3, 5)], 541, 447),
+        ('dis', [i for i in range(1, 51) if bin(i).count('1') in (2, 3, 5)], 537, 443),
         ('mu', [i for i in range(1, 194) if happy(i)], 587, 489),
     ]
     for mode, numbers, size, steps in sequences:

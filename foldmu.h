@@ -1,6 +1,6 @@
 /* Copyright (C) 2026 Nunziante Immediata. GNU GPL version 3 only. */
 /* Machine-resident linker for large Unshackled programs. */
-enum { DMBASE=30200, DSECOND=398000, DFIRST=MEM+3, DG=VG, DI=94*291+25,
+enum { DSECOND=398000, DFIRST=MEM+3, DG=VG, DI=94*291+25,
        DREAD=0, DWRITE=24, DD1=44, DD2, DBUSY, DHIGH, DHOLD, DRELOAD, DRC=55, DMLIMIT=80 };
 typedef struct {int count,id,up,part,kids[4];} DNode;
 typedef struct {int size,root;DNode h[512];} DTree;
